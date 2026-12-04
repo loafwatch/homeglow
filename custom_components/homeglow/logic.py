@@ -1,0 +1,541 @@
+"""Pure Homeglow logic: picking chores, points and stats.
+
+Nothing in here imports Home Assistant, so it can be unit tested on its own.
+All datetimes are timezone-aware; ``now`` is always passed in.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+import random
+from typing import Any
+import uuid
+
+DEFAULT_BOARD_SIZE = 5
+DEFAULT_ROOMS = ["Kitchen", "Hallway", "Living Room", "Bedroom", "Bathroom", "Office"]
+
+# Tuning knobs for the picker (all guesses, easy to tweak).
+NEVER_DONE_RATIO = 1.5  # a chore that has never been done counts as 1.5x overdue
+MAX_RATIO = 3.0  # cap so one very overdue chore can't hog the board forever
+NOT_DUE_PENALTY = 1.0  # chores still "fresh" sink below anything that is due
+SAME_ROOM_PENALTY = 0.6  # per chore from the same room already on the board
+ROOM_NEGLECT_BONUS = 0.5  # max bonus for a room nobody has touched in a week
+ROOM_NEGLECT_DAYS = 7.0
+NOT_REQUIRED_MIN_HOURS = 24  # "Not required" pushes a chore back at least a day...
+NOT_REQUIRED_SHARE = 0.5  # ...or half its longevity, whichever is longer
+JITTER = 0.08  # small randomness so ties don't always resolve the same way
+QUICK_MINUTES = 5  # a "quick win" chore
+QUICK_WIN_BONUS = 0.4  # boost quick wins while the board has none
+BIG_MINUTES = 30  # a "big job" by time...
+BIG_EFFORT = 4  # ...or by effort
+BIG_JOB_PENALTY = 1.0  # discourage a second big job on the board
+OVERDUE_BONUS = 0.5  # +50% points for clearing an overdue chore
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def empty_data() -> dict[str, Any]:
+    return {
+        "chores": {},
+        "history": [],
+        "board": [],
+        "imported": [],
+        "settings": {"board_size": DEFAULT_BOARD_SIZE, "rooms": list(DEFAULT_ROOMS)},
+    }
+
+
+def _parse(iso: str | None) -> datetime | None:
+    return datetime.fromisoformat(iso) if iso else None
+
+
+def days_since(iso: str | None, now: datetime) -> float | None:
+    then = _parse(iso)
+    if then is None:
+        return None
+    return max(0.0, (now - then).total_seconds() / 86400)
+
+
+def points_for(chore: dict[str, Any]) -> int:
+    """Longer and harder chores score more. 15 min at effort 3 = 6 points."""
+    minutes = max(1, int(chore.get("minutes", 10)))
+    effort = min(5, max(1, int(chore.get("effort", 2))))
+    return max(1, round(minutes * (effort + 1) / 10))
+
+
+def due_ratio(chore: dict[str, Any], now: datetime) -> float:
+    """How far through its longevity a chore is. 1.0 = due today."""
+    since = days_since(chore.get("last_done"), now)
+    if since is None:
+        return NEVER_DONE_RATIO
+    longevity = max(0.25, float(chore.get("longevity_days", 7)))
+    return min(MAX_RATIO, since / longevity)
+
+
+def status_for(chore: dict[str, Any], now: datetime) -> str:
+    if not chore.get("last_done"):
+        return "new"
+    ratio = due_ratio(chore, now)
+    if ratio < 1:
+        return "fresh"
+    if ratio < 2:
+        return "due"
+    return "overdue"
+
+
+def _room_last_done(data: dict[str, Any]) -> dict[str, str]:
+    last: dict[str, str] = {}
+    for chore in data["chores"].values():
+        done = chore.get("last_done")
+        room = chore.get("room") or "Anywhere"
+        if done and (room not in last or done > last[room]):
+            last[room] = done
+    return last
+
+
+def is_quick(chore: dict[str, Any]) -> bool:
+    return int(chore.get("minutes", 10)) <= QUICK_MINUTES
+
+
+def is_big(chore: dict[str, Any]) -> bool:
+    return int(chore.get("minutes", 10)) >= BIG_MINUTES or int(chore.get("effort", 2)) >= BIG_EFFORT
+
+
+def score(
+    chore: dict[str, Any],
+    now: datetime,
+    board_rooms: list[str],
+    room_last: dict[str, str],
+    rng: random.Random,
+    board: list[dict[str, Any]] | None = None,
+) -> float:
+    ratio = due_ratio(chore, now)
+    value = ratio
+    if ratio < 1:
+        value -= NOT_DUE_PENALTY
+    room = chore.get("room") or "Anywhere"
+    value -= SAME_ROOM_PENALTY * board_rooms.count(room)
+    room_days = days_since(room_last.get(room), now)
+    neglect = ROOM_NEGLECT_DAYS if room_days is None else room_days
+    value += ROOM_NEGLECT_BONUS * min(1.0, neglect / ROOM_NEGLECT_DAYS)
+    board = board or []
+    if is_quick(chore) and not any(is_quick(c) for c in board):
+        value += QUICK_WIN_BONUS
+    if is_big(chore) and any(is_big(c) for c in board):
+        value -= BIG_JOB_PENALTY
+    value += rng.uniform(0, JITTER)
+    return value
+
+
+def _is_snoozed(chore: dict[str, Any], now: datetime) -> bool:
+    until = _parse(chore.get("skip_until"))
+    return until is not None and until > now
+
+
+def _surfaces(chore: dict[str, Any]) -> bool:
+    """Ad-hoc ("anytime") and archived chores never go on the board."""
+    return not chore.get("archived") and not chore.get("adhoc")
+
+
+def fill_board(
+    data: dict[str, Any], now: datetime, rng: random.Random | None = None
+) -> list[str]:
+    """Drop missing chores from the board and top it up to board_size.
+
+    Returns the ids that were added.
+    """
+    rng = rng or random.Random()
+    chores = data["chores"]
+    size = int(data["settings"].get("board_size", DEFAULT_BOARD_SIZE))
+    board = [cid for cid in data["board"] if cid in chores and _surfaces(chores[cid])]
+    added: list[str] = []
+    room_last = _room_last_done(data)
+
+    def candidates(allow_snoozed: bool) -> list[dict[str, Any]]:
+        return [
+            c
+            for cid, c in chores.items()
+            if cid not in board
+            and _surfaces(c)
+            and (allow_snoozed or not _is_snoozed(c, now))
+        ]
+
+    while len(board) < size:
+        pool = candidates(False) or candidates(True)
+        if not pool:
+            break
+        on_board = [chores[cid] for cid in board]
+        rooms = [c.get("room") or "Anywhere" for c in on_board]
+        best = max(pool, key=lambda c: score(c, now, rooms, room_last, rng, on_board))
+        board.append(best["id"])
+        added.append(best["id"])
+    data["board"] = board[:size] if len(board) > size else board
+    return added
+
+
+def complete(
+    data: dict[str, Any],
+    chore_id: str,
+    people: list[dict[str, str]],
+    now: datetime,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Record a chore as done by one or more people and refill the board."""
+    chore = data["chores"].get(chore_id)
+    if chore is None:
+        raise KeyError(chore_id)
+    if not people:
+        raise ValueError("at least one person is needed")
+    base = points_for(chore)
+    bonus = round(base * OVERDUE_BONUS) if status_for(chore, now) == "overdue" else 0
+    total = base + bonus
+    share = round(total / len(people), 1)
+    entry = {
+        "id": new_id(),
+        "chore_id": chore_id,
+        "chore_name": chore["name"],
+        "room": chore.get("room") or "Anywhere",
+        "people": [{"id": p["id"], "name": p.get("name", p["id"])} for p in people],
+        "points": total,
+        "bonus": bonus,
+        "share": share,
+        "minutes": chore.get("minutes", 0),
+        "ts": now.isoformat(),
+        "prev_last_done": chore.get("last_done"),
+    }
+    data["history"].append(entry)
+    chore["last_done"] = now.isoformat()
+    chore.pop("skip_until", None)
+    data["board"] = [cid for cid in data["board"] if cid != chore_id]
+    fill_board(data, now, rng)
+    return entry
+
+
+def undo(data: dict[str, Any], entry_id: str, now: datetime) -> bool:
+    """Remove a history entry, restoring the chore's previous last_done."""
+    for idx, entry in enumerate(data["history"]):
+        if entry["id"] == entry_id:
+            break
+    else:
+        return False
+    data["history"].pop(idx)
+    chore = data["chores"].get(entry["chore_id"])
+    if chore is not None:
+        # Latest remaining record wins; fall back to what it was before.
+        candidates = [e["ts"] for e in data["history"] if e["chore_id"] == entry["chore_id"]]
+        if entry["prev_last_done"]:
+            candidates.append(entry["prev_last_done"])
+        chore["last_done"] = max(candidates) if candidates else None
+    return True
+
+
+def not_required(
+    data: dict[str, Any], chore_id: str, now: datetime, rng: random.Random | None = None
+) -> None:
+    """"Not required": it doesn't need doing yet, so push it back off the board.
+
+    No points, nothing in the history or stats.
+    """
+    chore = data["chores"].get(chore_id)
+    if chore is None:
+        raise KeyError(chore_id)
+    hours = max(
+        NOT_REQUIRED_MIN_HOURS,
+        float(chore.get("longevity_days", 7)) * 24 * NOT_REQUIRED_SHARE,
+    )
+    chore["skip_until"] = (now + timedelta(hours=hours)).isoformat()
+    data["board"] = [cid for cid in data["board"] if cid != chore_id]
+    fill_board(data, now, rng)
+
+
+CHORE_FIELDS = (
+    "name", "room", "minutes", "effort", "longevity_days", "icon", "notes", "archived", "adhoc", "review",
+)
+
+
+def clean_chore(fields: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key in CHORE_FIELDS:
+        if key in fields and fields[key] is not None:
+            out[key] = fields[key]
+    if "name" in out:
+        out["name"] = str(out["name"]).strip()[:80]
+        if not out["name"]:
+            raise ValueError("name is required")
+    if "room" in out:
+        out["room"] = str(out["room"]).strip()[:40] or "Anywhere"
+    if "minutes" in out:
+        out["minutes"] = min(600, max(1, int(out["minutes"])))
+    if "effort" in out:
+        out["effort"] = min(5, max(1, int(out["effort"])))
+    if "longevity_days" in out:
+        out["longevity_days"] = min(730, max(0.25, float(out["longevity_days"])))
+    for flag in ("archived", "adhoc", "review"):
+        if flag in out:
+            out[flag] = bool(out[flag])
+    return out
+
+
+def add_chore(
+    data: dict[str, Any], fields: dict[str, Any], now: datetime, fill: bool = True
+) -> dict[str, Any]:
+    chore = {
+        "id": new_id(),
+        "room": "Anywhere",
+        "minutes": 10,
+        "effort": 2,
+        "longevity_days": 7,
+        "icon": "",
+        "notes": "",
+        "archived": False,
+        "adhoc": False,
+        "review": False,
+        "last_done": None,
+        "created": now.isoformat(),
+    }
+    chore.update(clean_chore(fields))
+    if not chore.get("name"):
+        raise ValueError("name is required")
+    data["chores"][chore["id"]] = chore
+    if fill:
+        fill_board(data, now)
+    return chore
+
+
+def add_chores(
+    data: dict[str, Any], fields: dict[str, Any], rooms: list[str], now: datetime
+) -> list[dict[str, Any]]:
+    """Create the same chore once per room (e.g. "Hoover carpet" upstairs and down)."""
+    rooms = [r for r in dict.fromkeys(rooms or [fields.get("room") or "Anywhere"]) if r]
+    made = [add_chore(data, {**fields, "room": room}, now, fill=False) for room in rooms]
+    fill_board(data, now)
+    return made
+
+
+def update_chore(
+    data: dict[str, Any], chore_id: str, fields: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    chore = data["chores"].get(chore_id)
+    if chore is None:
+        raise KeyError(chore_id)
+    chore.update(clean_chore(fields))
+    if "review" not in fields:
+        chore["review"] = False  # any edit counts as "checked"
+    fill_board(data, now)
+    return chore
+
+
+def chore_key(room: str, name: str) -> str:
+    return f"{(room or 'Anywhere').strip().lower()}|{name.strip().lower()}"
+
+
+def import_chores(
+    data: dict[str, Any], chores: list[dict[str, Any]], now: datetime
+) -> list[dict[str, Any]]:
+    """Add chores from a house list, once each.
+
+    A chore is only ever imported once (by room + name), so deleting or renaming
+    it in the app sticks, and re-running the import never makes duplicates.
+    Imported chores are flagged for review because their details are guesses.
+    """
+    seen = set(data.setdefault("imported", []))
+    existing = {chore_key(c.get("room"), c["name"]) for c in data["chores"].values()}
+    added = []
+    for fields in chores:
+        key = chore_key(fields.get("room"), fields["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        data["imported"].append(key)
+        if key in existing:
+            continue
+        added.append(add_chore(data, {"review": True, **fields}, now, fill=False))
+    for chore in added:
+        room = chore["room"]
+        if room not in data["settings"].setdefault("rooms", []):
+            data["settings"]["rooms"].append(room)
+    fill_board(data, now)
+    return added
+
+
+def migrate(data: dict[str, Any]) -> dict[str, Any]:
+    """Bring stored data up to date with the current shape."""
+    for chore in data["chores"].values():
+        if "paused" in chore:
+            chore["archived"] = bool(chore.pop("paused"))
+    data.setdefault("imported", [])
+    return data
+
+
+def delete_chore(data: dict[str, Any], chore_id: str, now: datetime) -> None:
+    data["chores"].pop(chore_id, None)
+    fill_board(data, now)
+
+
+# ---------------------------------------------------------------- views
+
+
+def chore_view(chore: dict[str, Any], now: datetime) -> dict[str, Any]:
+    return {
+        **{k: v for k, v in chore.items() if k != "skip_until"},
+        "points": points_for(chore),
+        "status": status_for(chore, now),
+        "days_since": days_since(chore.get("last_done"), now),
+        "snoozed": _is_snoozed(chore, now),
+    }
+
+
+def glow(data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """House 'glow': share of active chores still within their longevity."""
+    rooms: dict[str, list[int]] = {}
+    for chore in data["chores"].values():
+        if not _surfaces(chore):
+            continue
+        room = chore.get("room") or "Anywhere"
+        fresh = 1 if status_for(chore, now) == "fresh" else 0
+        rooms.setdefault(room, []).append(fresh)
+    total = sum(len(v) for v in rooms.values())
+    fresh_total = sum(sum(v) for v in rooms.values())
+    return {
+        "overall": round(100 * fresh_total / total) if total else 0,
+        "rooms": sorted(
+            (
+                {"room": r, "percent": round(100 * sum(v) / len(v)), "chores": len(v)}
+                for r, v in rooms.items()
+            ),
+            key=lambda x: x["percent"],
+        ),
+    }
+
+
+def period_start(period: str, now: datetime) -> datetime | None:
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if period == "today":
+        return midnight
+    if period == "week":
+        return midnight - timedelta(days=now.weekday())  # Monday
+    if period == "month":
+        return midnight.replace(day=1)
+    return None
+
+
+def _streak(days: set[str], now: datetime) -> int:
+    """Consecutive days (ending today or yesterday) with at least one chore."""
+    day = now.date()
+    if day.isoformat() not in days:
+        day -= timedelta(days=1)
+    count = 0
+    while day.isoformat() in days:
+        count += 1
+        day -= timedelta(days=1)
+    return count
+
+
+def leaderboard(data: dict[str, Any], now: datetime, period: str) -> list[dict[str, Any]]:
+    start = period_start(period, now)
+    people: dict[str, dict[str, Any]] = {}
+    active_days: dict[str, set[str]] = {}
+    tz = now.tzinfo
+    for entry in data["history"]:
+        ts = datetime.fromisoformat(entry["ts"]).astimezone(tz)
+        for person in entry["people"]:
+            active_days.setdefault(person["id"], set()).add(ts.date().isoformat())
+            if start is not None and ts < start:
+                continue
+            row = people.setdefault(
+                person["id"],
+                {"id": person["id"], "name": person["name"], "points": 0.0,
+                 "chores": 0, "minutes": 0, "rooms": {}},
+            )
+            row["name"] = person["name"]
+            row["points"] += entry["share"]
+            row["chores"] += 1
+            row["minutes"] += round(entry.get("minutes", 0) / len(entry["people"]))
+            row["rooms"][entry["room"]] = row["rooms"].get(entry["room"], 0) + 1
+    rows = []
+    for row in people.values():
+        top_room = max(row["rooms"].items(), key=lambda kv: kv[1])[0] if row["rooms"] else None
+        rows.append({
+            **{k: v for k, v in row.items() if k != "rooms"},
+            "points": round(row["points"], 1),
+            "top_room": top_room,
+            "streak": _streak(active_days.get(row["id"], set()), now),
+        })
+    rows.sort(key=lambda r: (-r["points"], -r["chores"], r["name"]))
+    return rows
+
+
+def stats(data: dict[str, Any], now: datetime, period: str = "week") -> dict[str, Any]:
+    start = period_start(period, now)
+    in_period = [
+        e for e in data["history"]
+        if start is None or datetime.fromisoformat(e["ts"]) >= start
+    ]
+    return {
+        "period": period,
+        "leaderboard": leaderboard(data, now, period),
+        "glow": glow(data, now),
+        "totals": {
+            "chores": len(in_period),
+            "points": sum(e["points"] for e in in_period),
+            "minutes": sum(e.get("minutes", 0) for e in in_period),
+        },
+        "recent": list(reversed(data["history"][-20:])),
+    }
+
+
+def all_rooms(data: dict[str, Any]) -> list[str]:
+    """Configured rooms first, in their order, then any extra ones chores use."""
+    rooms = list(data["settings"].get("rooms") or [])
+    extra = sorted({c.get("room") or "Anywhere" for c in data["chores"].values()} - set(rooms))
+    return rooms + extra
+
+
+def board_view(data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    chores = data["chores"]
+    return {
+        "board": [chore_view(chores[cid], now) for cid in data["board"] if cid in chores],
+        "chores": sorted(
+            (chore_view(c, now) for c in chores.values()),
+            key=lambda c: (c.get("room") or "", c["name"].lower()),
+        ),
+        "anytime": sorted(
+            (chore_view(c, now) for c in chores.values() if c.get("adhoc") and not c.get("archived")),
+            key=lambda c: c["name"].lower(),
+        ),
+        "rooms": all_rooms(data),
+        "glow": glow(data, now),
+        "last": data["history"][-1] if data["history"] else None,
+        "settings": data["settings"],
+    }
+
+
+SEED_CHORES = [
+    # Generic starter chores, used only when there is no house list in
+    # <config>/homeglow/*.json. Everything can be edited in the app.
+    {"name": "Wipe worktops", "room": "Kitchen", "minutes": 5, "effort": 1, "longevity_days": 7, "icon": "mdi:spray-bottle"},
+    {"name": "Clean the hob", "room": "Kitchen", "minutes": 10, "effort": 2, "longevity_days": 14, "icon": "mdi:stove"},
+    {"name": "Clean the microwave", "room": "Kitchen", "minutes": 10, "effort": 2, "longevity_days": 14, "icon": "mdi:microwave"},
+    {"name": "Clean the oven", "room": "Kitchen", "minutes": 45, "effort": 5, "longevity_days": 90, "icon": "mdi:stove"},
+    {"name": "Mop the floor", "room": "Hallway", "minutes": 10, "effort": 2, "longevity_days": 7, "icon": "mdi:broom"},
+    {"name": "Tidy shoes and coats", "room": "Hallway", "minutes": 5, "effort": 1, "longevity_days": 7, "icon": "mdi:hanger"},
+    {"name": "Hoover carpet", "room": "Living Room", "minutes": 15, "effort": 2, "longevity_days": 7, "icon": "mdi:vacuum"},
+    {"name": "Dust shelves", "room": "Living Room", "minutes": 10, "effort": 1, "longevity_days": 30, "icon": "mdi:feather"},
+    {"name": "Change bed sheets", "room": "Bedroom", "minutes": 15, "effort": 3, "longevity_days": 7, "icon": "mdi:bed"},
+    {"name": "Hoover under the bed", "room": "Bedroom", "minutes": 10, "effort": 2, "longevity_days": 30, "icon": "mdi:vacuum"},
+    {"name": "Clean the toilet", "room": "Bathroom", "minutes": 10, "effort": 3, "longevity_days": 7, "icon": "mdi:toilet"},
+    {"name": "Scrub the shower", "room": "Bathroom", "minutes": 20, "effort": 4, "longevity_days": 7, "icon": "mdi:shower-head"},
+    {"name": "Clear the desk", "room": "Office", "minutes": 10, "effort": 1, "longevity_days": 7, "icon": "mdi:desk"},
+    {"name": "Wipe skirting boards", "room": "Office", "minutes": 10, "effort": 2, "longevity_days": 90, "icon": "mdi:spray-bottle"},
+    # Anytime: everyday jobs you can log for points, never put on the board.
+    {"name": "Empty the dishwasher", "room": "Kitchen", "minutes": 5, "effort": 1, "longevity_days": 7, "icon": "mdi:dishwasher", "adhoc": True},
+    {"name": "Take the bins out", "room": "Kitchen", "minutes": 5, "effort": 1, "longevity_days": 7, "icon": "mdi:trash-can", "adhoc": True},
+    {"name": "Hang up the washing", "room": "Anywhere", "minutes": 10, "effort": 1, "longevity_days": 7, "icon": "mdi:hanger", "adhoc": True},
+]
+
+
+def seed(data: dict[str, Any], now: datetime) -> None:
+    for fields in SEED_CHORES:
+        add_chore(data, fields, now, fill=False)
+    fill_board(data, now)
