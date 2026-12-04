@@ -1,0 +1,759 @@
+/* Homeglow panel for Home Assistant. Plain web component, no build step. */
+
+const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
+const MINUTES = [5, 10, 15, 20, 30, 45, 60];
+const REPEATS = [
+  [7, "1 week"], [14, "2 weeks"], [30, "1 month"], [90, "3 months"], [180, "6 months"], [365, "12 months"],
+];
+const PERIODS = [["week", "This week"], ["month", "This month"], ["all", "All time"]];
+const ICON_HINTS = [
+  [/hoover|vacuum/i, "mdi:vacuum"], [/mop/i, "mdi:broom"], [/sweep/i, "mdi:broom"],
+  [/dust/i, "mdi:feather"], [/toilet|loo/i, "mdi:toilet"], [/shower/i, "mdi:shower-head"],
+  [/bath/i, "mdi:bathtub"], [/sink|tap/i, "mdi:faucet"], [/bed|sheet/i, "mdi:bed"],
+  [/bin|rubbish|trash|recycl/i, "mdi:trash-can"], [/hob|oven|cooker/i, "mdi:stove"],
+  [/fridge|freezer/i, "mdi:fridge"], [/dish|wash.?up/i, "mdi:silverware-clean"],
+  [/laundry|washing|clothes/i, "mdi:washing-machine"], [/iron/i, "mdi:iron"],
+  [/window|glass|mirror/i, "mdi:window-closed-variant"], [/plant|water/i, "mdi:flower"],
+  [/toy/i, "mdi:teddy-bear"], [/desk/i, "mdi:desk"], [/skirting|wipe|spray/i, "mdi:spray-bottle"],
+  [/tidy|declutter/i, "mdi:basket"], [/car/i, "mdi:car-wash"], [/garden|lawn|mow/i, "mdi:mower"],
+];
+const STATUS_TEXT = { new: "Never done", fresh: "Fresh", due: "Due", overdue: "Overdue" };
+const CHEERS = ["Nice one", "Sparkling", "Legend", "Glowing", "Smashed it", "Top work"];
+
+const esc = (v) =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const ago = (days) => {
+  if (days == null) return "Never done";
+  if (days < 1 / 24) return "Just now";
+  if (days < 1) return `${Math.round(days * 24)}h ago`;
+  if (days < 2) return "Yesterday";
+  if (days < 14) return `${Math.round(days)} days ago`;
+  if (days < 60) return `${Math.round(days / 7)} weeks ago`;
+  return `${Math.round(days / 30)} months ago`;
+};
+const agoTs = (iso) => ago((Date.now() - new Date(iso).getTime()) / 86400000);
+const repeatLabel = (d) => (REPEATS.find(([n]) => n === d) || [0, `Every ${d} days`])[1];
+const mins = (m) => (m >= 60 ? `${Math.floor(m / 60)}h ${m % 60 ? (m % 60) + "m" : ""}`.trim() : `${m} min`);
+const pointsFor = (m, e) => Math.max(1, Math.round((m * (e + 1)) / 10));
+const guessIcon = (name) => (ICON_HINTS.find(([re]) => re.test(name)) || [0, "mdi:shimmer"])[1];
+const initials = (n) => n.split(/\s+/).map((w) => w[0]).join("").slice(0, 2).toUpperCase();
+
+class HomeglowPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._tab = "today";
+    this._period = "week";
+    this._data = null;
+    this._stats = null;
+    this._sheet = null; // {kind: "done"|"edit"|"rooms", ...}
+    this._toast = null;
+    this._arrived = new Set();
+    this._confirm = null;
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (this._menu) this._menu.hass = hass;
+    if (first) this._init();
+  }
+  get hass() { return this._hass; }
+
+  set narrow(v) {
+    this._narrow = v;
+    if (this._menu) this._menu.narrow = v;
+  }
+
+  disconnectedCallback() {
+    if (this._unsub) { this._unsub.then((u) => u()).catch(() => {}); this._unsub = null; }
+  }
+
+  connectedCallback() {
+    if (this._hass && !this._unsub && this._shell) this._subscribe();
+  }
+
+  async _init() {
+    this._buildShell();
+    this._subscribe();
+    await this._refresh();
+  }
+
+  _subscribe() {
+    this._unsub = this._hass.connection.subscribeMessage(() => this._refresh(), { type: "homeglow/subscribe" });
+  }
+
+  async _refresh() {
+    try {
+      const before = new Set((this._data?.board || []).map((c) => c.id));
+      this._data = await this._hass.callWS({ type: "homeglow/board" });
+      if (before.size) {
+        for (const c of this._data.board) if (!before.has(c.id)) this._arrived.add(c.id);
+      }
+      if (this._tab === "stats") this._stats = await this._hass.callWS({ type: "homeglow/stats", period: this._period });
+      this._error = null;
+    } catch (err) {
+      this._error = err.message || String(err);
+    }
+    this._render();
+    setTimeout(() => this._arrived.clear(), 1200);
+  }
+
+  async _ws(msg) {
+    try {
+      return await this._hass.callWS(msg);
+    } catch (err) {
+      this._showToast(`Couldn't save: ${err.message || err}`);
+      throw err;
+    }
+  }
+
+  // ------------------------------------------------------------ people
+
+  get _people() {
+    const people = Object.values(this._hass.states)
+      .filter((s) => s.entity_id.startsWith("person."))
+      .map((s) => ({
+        id: s.entity_id,
+        name: s.attributes.friendly_name || s.entity_id.slice(7),
+        picture: s.attributes.entity_picture,
+        user_id: s.attributes.user_id,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (!people.length && this._hass.user) {
+      people.push({ id: `user.${this._hass.user.id}`, name: this._hass.user.name, user_id: this._hass.user.id });
+    }
+    return people;
+  }
+
+  get _me() {
+    return this._people.find((p) => p.user_id && p.user_id === this._hass.user?.id);
+  }
+
+  _avatar(p, size = 44) {
+    const style = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px`;
+    return p.picture
+      ? `<img class="avatar" style="${style}" src="${esc(p.picture)}" alt="">`
+      : `<span class="avatar" style="${style}">${esc(initials(p.name || "?"))}</span>`;
+  }
+
+  _personById(id, fallbackName) {
+    return this._people.find((p) => p.id === id) || { id, name: fallbackName || id };
+  }
+
+  // ------------------------------------------------------------ shell
+
+  _buildShell() {
+    this.shadowRoot.innerHTML = `
+      <style>${STYLE}</style>
+      <div class="toolbar">
+        <div id="menu"></div>
+        <div class="title"><ha-icon icon="mdi:shimmer"></ha-icon> Homeglow</div>
+        <div id="pill"></div>
+      </div>
+      <nav class="tabs">
+        <button data-tab="today">Today</button>
+        <button data-tab="stats">Leaderboard</button>
+        <button data-tab="chores">Chores</button>
+      </nav>
+      <main id="main"></main>
+      <div id="sheet"></div>
+      <div id="toast"></div>`;
+    const menu = document.createElement("ha-menu-button");
+    menu.hass = this._hass;
+    menu.narrow = this._narrow;
+    this.shadowRoot.getElementById("menu").appendChild(menu);
+    this._menu = menu;
+    this._shell = true;
+    this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
+    this.shadowRoot.addEventListener("input", (e) => this._onInput(e));
+  }
+
+  _render() {
+    if (!this._shell) return;
+    const root = this.shadowRoot;
+    root.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === this._tab));
+    const glow = this._data?.glow?.overall ?? 0;
+    root.getElementById("pill").innerHTML = this._data
+      ? `<div class="pill" title="House glow"><ha-icon icon="mdi:white-balance-sunny"></ha-icon>${glow}%</div>` : "";
+    const main = root.getElementById("main");
+    if (this._error) main.innerHTML = `<div class="empty">Homeglow couldn't load: ${esc(this._error)}</div>`;
+    else if (!this._data) main.innerHTML = `<div class="empty">Loading…</div>`;
+    else if (this._tab === "today") main.innerHTML = this._renderToday();
+    else if (this._tab === "stats") main.innerHTML = this._renderStats();
+    else main.innerHTML = this._renderChores();
+    this._renderSheet();
+    this._renderToast();
+  }
+
+  // ------------------------------------------------------------ today
+
+  _glowCard() {
+    const g = this._data.glow;
+    const word = g.overall >= 80 ? "Glowing" : g.overall >= 50 ? "Warming up" : g.overall >= 20 ? "Flickering" : "Needs some love";
+    return `
+      <div class="card glow">
+        <div class="glow-head"><span>House glow</span><b>${g.overall}%</b></div>
+        <div class="bar"><span style="width:${g.overall}%"></span></div>
+        <div class="muted">${word} · ${this._data.chores.filter((c) => !c.archived && !c.adhoc).length} chores across ${g.rooms.length} rooms</div>
+      </div>`;
+  }
+
+  _choreCard(c) {
+    const dots = [1, 2, 3, 4, 5].map((i) => `<i class="${i <= c.effort ? "on" : ""}"></i>`).join("");
+    return `
+      <div role="button" tabindex="0" class="card chore ${c.status} ${this._arrived.has(c.id) ? "arrive" : ""}" data-action="open" data-id="${c.id}">
+        <button class="edit-btn" data-action="edit" data-id="${c.id}" title="Edit chore"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>
+        <span class="ico ${c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
+        <span class="body">
+          <span class="name">${esc(c.name)}</span>
+          <span class="room">${esc(c.room)}</span>
+          <span class="meta">
+            <span><ha-icon icon="mdi:timer-outline"></ha-icon>${mins(c.minutes)}</span>
+            <span class="dots" title="${EFFORT[c.effort - 1]}">${dots}</span>
+            <span class="pts">+${c.points}</span>
+          </span>
+        </span>
+        <span class="status ${c.status}">${c.status === "fresh" ? ago(c.days_since) : c.last_done ? `${STATUS_TEXT[c.status]} · ${ago(c.days_since)}` : STATUS_TEXT.new}</span>
+      </div>`;
+  }
+
+  _renderToday() {
+    const board = this._data.board;
+    if (!board.length && !(this._data.anytime || []).length) {
+      return `${this._glowCard()}<div class="empty">No chores yet.<br><button class="btn primary" data-action="add">Add your first chore</button></div>`;
+    }
+    return `${this._glowCard()}
+      <div class="section-title">Pick one, any one <span class="muted">· tap when it's done</span></div>
+      <div class="grid">${board.map((c) => this._choreCard(c)).join("")}</div>
+      ${this._anytime()}`;
+  }
+
+  _anytime() {
+    const list = this._data.anytime || [];
+    if (!list.length) return "";
+    return `
+      <div class="section-title">Anytime chores <span class="muted">· everyday jobs, log them for points</span></div>
+      <div class="anytime-grid">${list.map((c) => `
+        <button class="card mini" data-action="open" data-id="${c.id}">
+          <span class="ico small anytime"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
+          <span class="body"><span class="name">${esc(c.name)}</span><span class="muted">${ago(c.days_since)} · +${c.points}</span></span>
+        </button>`).join("")}</div>`;
+  }
+
+  // ------------------------------------------------------------ stats
+
+  _renderStats() {
+    const s = this._stats;
+    const seg = `<div class="seg">${PERIODS.map(([k, l]) => `<button data-action="period" data-period="${k}" class="${k === this._period ? "active" : ""}">${l}</button>`).join("")}</div>`;
+    if (!s) return `${seg}<div class="empty">Loading…</div>`;
+    const medals = ["🥇", "🥈", "🥉"];
+    const rows = s.leaderboard.length
+      ? s.leaderboard.map((r, i) => {
+          const p = this._personById(r.id, r.name);
+          return `<div class="card lb ${i === 0 ? "lead" : ""}">
+            <span class="rank">${medals[i] || i + 1}</span>
+            ${this._avatar(p, 48)}
+            <span class="body">
+              <span class="name">${esc(p.name)}</span>
+              <span class="muted">${r.chores} chore${r.chores === 1 ? "" : "s"} · ${mins(r.minutes)}${r.streak > 1 ? ` · ${r.streak} day streak 🔥` : ""}${r.top_room ? ` · loves the ${esc(r.top_room)}` : ""}</span>
+            </span>
+            <span class="score">${r.points}<small>pts</small></span>
+          </div>`;
+        }).join("")
+      : `<div class="empty small">Nobody's on the board yet. First chore wins bragging rights.</div>`;
+    const rooms = s.glow.rooms.map((r) => `
+      <div class="roomrow"><span>${esc(r.room)}</span><div class="bar small"><span style="width:${r.percent}%"></span></div><b>${r.percent}%</b></div>`).join("");
+    const recent = s.recent.length
+      ? s.recent.slice(0, 8).map((e) => `
+        <div class="recent">
+          <span class="body"><b>${esc(e.people.map((p) => this._personById(p.id, p.name).name).join(" & "))}</b> ${esc(e.chore_name)} <span class="muted">· ${esc(e.room)} · ${agoTs(e.ts)}</span></span>
+          <span class="pts">+${e.points}</span>
+          <button class="icon-btn ${this._confirm === "undo:" + e.id ? "danger" : ""}" data-action="undo" data-id="${e.id}" title="Undo">
+            ${this._confirm === "undo:" + e.id ? "Sure?" : `<ha-icon icon="mdi:undo"></ha-icon>`}</button>
+        </div>`).join("")
+      : `<div class="muted">Nothing yet.</div>`;
+    return `${seg}
+      <div class="totals">
+        <div class="card stat"><b>${s.totals.chores}</b><span>chores done</span></div>
+        <div class="card stat"><b>${s.totals.points}</b><span>points</span></div>
+        <div class="card stat"><b>${mins(s.totals.minutes)}</b><span>of cleaning</span></div>
+      </div>
+      <div class="section-title">Leaderboard</div>${rows}
+      <div class="two">
+        <div class="card"><div class="section-title flat">Room glow</div>${rooms || '<div class="muted">No chores yet.</div>'}</div>
+        <div class="card"><div class="section-title flat">Recently done</div>${recent}</div>
+      </div>`;
+  }
+
+  // ------------------------------------------------------------ chores list
+
+  _choreRow(c) {
+    return `
+      <button class="row ${c.archived ? "archived" : ""}" data-action="edit" data-id="${c.id}">
+        <span class="ico small ${c.adhoc ? "anytime" : c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
+        <span class="body"><span class="name">${esc(c.name)}${c.review ? ' <span class="badge">Check me</span>' : ""}</span>
+          <span class="muted">${c.adhoc ? "Anytime" : repeatLabel(c.longevity_days)} · ${mins(c.minutes)} · ${EFFORT[c.effort - 1]} · ${c.archived ? "Archived" : ago(c.days_since)}</span></span>
+        <span class="dot ${c.archived || c.adhoc ? "" : c.status}"></span>
+      </button>`;
+  }
+
+  _renderChores() {
+    const all = this._data.chores;
+    const toCheck = all.filter((c) => c.review && !c.archived);
+    if (this._reviewOnly && !toCheck.length) this._reviewOnly = false;
+    const active = all.filter((c) => !c.archived && (!this._reviewOnly || c.review));
+    const archived = all.filter((c) => c.archived);
+    const byRoom = {};
+    for (const c of active) (byRoom[c.room] ||= []).push(c);
+    const groups = this._data.rooms
+      .filter((r) => byRoom[r])
+      .map((r) => `
+        <div class="section-title">${esc(r)} <span class="muted">· ${byRoom[r].length}</span></div>
+        <div class="card list">${byRoom[r].map((c) => this._choreRow(c)).join("")}</div>`).join("");
+    const banner = toCheck.length ? `
+      <div class="card banner">
+        <ha-icon icon="mdi:lightbulb-on-outline"></ha-icon>
+        <span class="body"><b>${toCheck.length} chore${toCheck.length === 1 ? " has" : "s have"} guessed details.</b>
+          <span class="muted">Tap one to check its time, effort and how often, then save. The badge goes once it's saved.</span></span>
+        <button class="btn" data-action="reviewonly">${this._reviewOnly ? "Show all" : "Show these"}</button>
+      </div>` : "";
+    const archivedHtml = archived.length ? `
+      <details class="archived-box" ${this._showArchived ? "open" : ""}>
+        <summary class="section-title" data-action="togglearchived">Archived <span class="muted">· ${archived.length} · kept out of the board and stats</span></summary>
+        <div class="card list">${archived.map((c) => this._choreRow(c)).join("")}</div>
+      </details>` : "";
+    return `
+      <div class="actions">
+        <button class="btn primary big" data-action="add"><ha-icon icon="mdi:plus"></ha-icon> Add chore</button>
+        <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Rooms & board</button>
+      </div>
+      ${banner}
+      ${groups || '<div class="empty">No chores yet. Add one above.</div>'}
+      ${archivedHtml}`;
+  }
+
+  // ------------------------------------------------------------ sheets
+
+  _renderSheet() {
+    const el = this.shadowRoot.getElementById("sheet");
+    const s = this._sheet;
+    if (!s) { el.innerHTML = ""; el.dataset.key = ""; return; }
+    let body = "";
+    if (s.kind === "done") body = this._doneSheet(s);
+    else if (s.kind === "edit") body = this._editSheet(s);
+    else if (s.kind === "rooms") body = this._roomsSheet(s);
+    const key = `${s.kind}:${s.id || ""}`;
+    const existing = el.querySelector(".sheet");
+    if (existing && el.dataset.key === key) {
+      // Same sheet: swap the contents only, so it doesn't re-animate or lose scroll.
+      const top = existing.scrollTop;
+      existing.innerHTML = body;
+      existing.scrollTop = top;
+      return;
+    }
+    el.dataset.key = key;
+    el.innerHTML = `<div class="scrim" data-action="close"></div><div class="sheet" role="dialog">${body}</div>`;
+  }
+
+  _doneSheet(s) {
+    const c = this._data.chores.find((x) => x.id === s.id);
+    if (!c) { this._sheet = null; return ""; }
+    const people = this._people.map((p) => `
+      <button class="person ${s.who.includes(p.id) ? "on" : ""}" data-action="who" data-id="${esc(p.id)}">
+        ${this._avatar(p, 64)}<span>${esc(p.name)}</span>
+      </button>`).join("");
+    const pts = c.status === "overdue" ? c.points + Math.round(c.points * 0.5) : c.points;
+    const share = s.who.length > 1 ? ` (${Math.round((pts / s.who.length) * 10) / 10} each)` : "";
+    return `
+      <div class="sheet-head">
+        <span class="ico ${c.adhoc ? "anytime" : c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
+        <div><div class="sheet-title">${esc(c.name)}</div><div class="muted">${esc(c.room)} · ${mins(c.minutes)} · ${EFFORT[c.effort - 1]} · ${ago(c.days_since)}</div></div>
+      </div>
+      ${c.notes ? `<div class="notes">${esc(c.notes)}</div>` : ""}
+      <div class="label">Who did it? <span class="muted">Tap more than one to share it</span></div>
+      <div class="people">${people}</div>
+      <button class="btn primary big wide" data-action="complete" ${s.who.length ? "" : "disabled"}>
+        <ha-icon icon="mdi:check-bold"></ha-icon> Done · +${pts} pts${share}</button>
+      ${pts > c.points ? `<div class="muted center">Includes a 50% bonus for rescuing an overdue chore 🔥</div>` : ""}
+      <div class="row-btns">
+        ${c.adhoc ? "" : `<button class="btn" data-action="notreq"><ha-icon icon="mdi:thumb-up-outline"></ha-icon> Not required</button>`}
+        <button class="btn" data-action="edit" data-id="${c.id}"><ha-icon icon="mdi:pencil"></ha-icon> Edit</button>
+      </div>`;
+  }
+
+  _editSheet(s) {
+    const f = s.form;
+    const rooms = [...new Set([...this._data.rooms, ...f.rooms])];
+    const roomChips = rooms.map((r) => `<button class="chip ${f.rooms.includes(r) ? "on" : ""}" data-action="room" data-room="${esc(r)}">${esc(r)}</button>`).join("");
+    const minuteChips = MINUTES.map((m) => `<button class="chip ${f.minutes === m ? "on" : ""}" data-action="set" data-field="minutes" data-value="${m}">${mins(m)}</button>`).join("");
+    const effortChips = EFFORT.map((l, i) => `<button class="chip ${f.effort === i + 1 ? "on" : ""}" data-action="set" data-field="effort" data-value="${i + 1}">${"●".repeat(i + 1)} ${l}</button>`).join("");
+    const repeatChips = REPEATS.map(([d, l]) => `<button class="chip ${f.longevity_days === d ? "on" : ""}" data-action="set" data-field="longevity_days" data-value="${d}">${l}</button>`).join("");
+    const icon = f.icon || guessIcon(f.name);
+    const deleting = this._confirm === "delete";
+    return `
+      <div class="sheet-title">${s.id ? "Edit chore" : "New chore"}</div>
+      <label class="label">What needs doing?</label>
+      <input class="input" data-field="name" value="${esc(f.name)}" placeholder="e.g. Hoover carpet" maxlength="80" autocomplete="off">
+      <label class="label">Type</label>
+      <div class="seg wide">
+        <button data-action="type" data-value="0" class="${f.adhoc ? "" : "active"}">✨ Surfaces automatically</button>
+        <button data-action="type" data-value="1" class="${f.adhoc ? "active" : ""}">🧺 Anytime</button>
+      </div>
+      <div class="muted">${f.adhoc ? "Everyday jobs like the dishwasher. Always available to log, never put on the board." : "The jobs that get forgotten. Homeglow brings them up when they're due."}</div>
+      <label class="label">${s.id ? "Room" : "Room(s)"} ${s.id ? "" : '<span class="muted">Pick several to make one chore per room</span>'}</label>
+      <div class="chips">${roomChips}</div>
+      <div class="inline"><input class="input" data-field="newRoom" value="${esc(f.newRoom || "")}" placeholder="Another room…" maxlength="40"><button class="btn" data-action="newroom">Add</button></div>
+      <label class="label">How long does it take?</label>
+      <div class="chips">${minuteChips}<input class="input tiny" type="number" min="1" max="600" data-field="minutes" value="${f.minutes}"> min</div>
+      <label class="label">Effort</label>
+      <div class="chips">${effortChips}</div>
+      ${f.adhoc ? "" : `<label class="label">How often? <span class="muted">How long it stays clean</span></label>
+      <div class="chips">${repeatChips}<span class="muted">or every</span><input class="input tiny" type="number" min="1" max="730" data-field="longevity_days" value="${f.longevity_days}"> days</div>`}
+      <details ${f.icon || f.notes ? "open" : ""}><summary class="label">Icon & notes</summary>
+        <div class="inline"><span class="ico small fresh"><ha-icon icon="${esc(icon)}"></ha-icon></span>
+        <input class="input" data-field="icon" value="${esc(f.icon)}" placeholder="${esc(guessIcon(f.name))} (auto)"></div>
+        <textarea class="input" data-field="notes" rows="2" placeholder="Tips, products to use…">${esc(f.notes)}</textarea>
+      </details>
+      <div class="preview muted">Worth <b>+${pointsFor(f.minutes, f.effort)} pts</b>${!s.id && f.rooms.length > 1 ? ` · makes ${f.rooms.length} chores` : ""}</div>
+      <button class="btn primary big wide" data-action="save" ${f.name.trim() && f.rooms.length ? "" : "disabled"}>${s.id ? (f.review ? "Looks right, save" : "Save") : "Add chore"}</button>
+      <div class="row-btns">
+        <button class="btn" data-action="close">Cancel</button>
+        ${s.id ? `<button class="btn" data-action="archive"><ha-icon icon="${f.archived ? "mdi:archive-arrow-up-outline" : "mdi:archive-outline"}"></ha-icon> ${f.archived ? "Restore" : "Archive"}</button>` : ""}
+        ${s.id ? `<button class="btn ${deleting ? "danger" : ""}" data-action="delete">${deleting ? "Tap again to delete" : "Delete"}</button>` : ""}
+      </div>`;
+  }
+
+  _roomsSheet(s) {
+    const sizes = [3, 4, 5, 6, 7, 8].map((n) => `<button class="chip ${s.size === n ? "on" : ""}" data-action="size" data-value="${n}">${n}</button>`).join("");
+    return `
+      <div class="sheet-title">Rooms & board</div>
+      <label class="label">Chores on the board at once</label>
+      <div class="chips">${sizes}</div>
+      <label class="label">Rooms <span class="muted">One per line, in the order you like</span></label>
+      <textarea class="input" rows="10" data-field="roomsText">${esc(s.roomsText)}</textarea>
+      <button class="btn primary big wide" data-action="saverooms">Save</button>
+      <div class="row-btns"><button class="btn" data-action="close">Cancel</button></div>`;
+  }
+
+  // ------------------------------------------------------------ toast
+
+  _showToast(text, entryId = null) {
+    clearTimeout(this._toastTimer);
+    this._toast = { text, entryId };
+    this._renderToast();
+    this._toastTimer = setTimeout(() => { this._toast = null; this._renderToast(); }, 6000);
+  }
+
+  _renderToast() {
+    const el = this.shadowRoot.getElementById("toast");
+    if (!el) return;
+    const t = this._toast;
+    el.innerHTML = t ? `<div class="toast"><span>${esc(t.text)}</span>${t.entryId ? `<button data-action="toastundo">Undo</button>` : ""}</div>` : "";
+  }
+
+  // ------------------------------------------------------------ events
+
+  _onInput(e) {
+    const field = e.target.dataset.field;
+    if (!field || !this._sheet) return;
+    const s = this._sheet;
+    if (s.kind === "rooms") { s[field] = e.target.value; return; }
+    if (s.kind !== "edit") return;
+    let v = e.target.type === "checkbox" ? e.target.checked : e.target.value;
+    if (field === "minutes" || field === "effort") v = parseInt(v, 10) || 1;
+    if (field === "longevity_days") v = parseFloat(v) || 1;
+    s.form[field] = v;
+    // Refresh only the bits that depend on typed values, so the keyboard stays put.
+    const root = this.shadowRoot;
+    const save = root.querySelector('[data-action="save"]');
+    if (save) save.disabled = !(s.form.name.trim() && s.form.rooms.length);
+    const prev = root.querySelector(".preview b");
+    if (prev) prev.textContent = `+${pointsFor(s.form.minutes, s.form.effort)} pts`;
+    if (field === "minutes" || field === "longevity_days") {
+      root.querySelectorAll(`.chip[data-field="${field}"]`).forEach((c) => c.classList.toggle("on", Number(c.dataset.value) === v));
+    }
+  }
+
+  _openEdit(id) {
+    const c = id ? this._data.chores.find((x) => x.id === id) : null;
+    this._confirm = null;
+    this._sheet = {
+      kind: "edit",
+      id: c?.id,
+      form: c
+        ? { name: c.name, rooms: [c.room], minutes: c.minutes, effort: c.effort, longevity_days: c.longevity_days, icon: c.icon || "", notes: c.notes || "", archived: !!c.archived, adhoc: !!c.adhoc, review: !!c.review }
+        : { name: "", rooms: [], minutes: 10, effort: 2, longevity_days: 7, icon: "", notes: "", archived: false, adhoc: false },
+    };
+  }
+
+  async _onClick(e) {
+    const tabBtn = e.target.closest("[data-tab]");
+    if (tabBtn) {
+      this._tab = tabBtn.dataset.tab;
+      this._confirm = null;
+      this._render();
+      if (this._tab === "stats") this._refresh();
+      return;
+    }
+    const el = e.target.closest("[data-action]");
+    if (!el) return;
+    const a = el.dataset.action;
+    const s = this._sheet;
+    if (a !== "undo" && a !== "delete") this._confirm = null;
+
+    switch (a) {
+      case "open":
+        this._sheet = { kind: "done", id: el.dataset.id, who: this._me ? [this._me.id] : [] };
+        if (!this._me && this._people.length === 1) this._sheet.who = [this._people[0].id];
+        break;
+      case "who": {
+        const id = el.dataset.id;
+        s.who = s.who.includes(id) ? s.who.filter((x) => x !== id) : [...s.who, id];
+        break;
+      }
+      case "complete": {
+        const people = s.who.map((id) => { const p = this._personById(id); return { id: p.id, name: p.name }; });
+        this._sheet = null;
+        this._render();
+        const entry = await this._ws({ type: "homeglow/complete", chore_id: s.id, people });
+        const cheer = CHEERS[Math.floor(Math.random() * CHEERS.length)];
+        this._showToast(`${cheer}, ${people.map((p) => p.name.split(" ")[0]).join(" & ")}! +${entry.points} pts ✨`, entry.id);
+        return;
+      }
+      case "notreq":
+        this._sheet = null;
+        this._render();
+        await this._ws({ type: "homeglow/not_required", chore_id: s.id });
+        this._showToast("Still looking good. We'll check back later.");
+        return;
+      case "toastundo": {
+        const id = this._toast?.entryId;
+        this._toast = null;
+        this._renderToast();
+        if (id) { await this._ws({ type: "homeglow/undo", entry_id: id }); this._showToast("Undone."); }
+        return;
+      }
+      case "undo":
+        if (this._confirm !== "undo:" + el.dataset.id) { this._confirm = "undo:" + el.dataset.id; break; }
+        this._confirm = null;
+        await this._ws({ type: "homeglow/undo", entry_id: el.dataset.id });
+        return;
+      case "period":
+        this._period = el.dataset.period;
+        this._stats = null;
+        this._render();
+        this._refresh();
+        return;
+      case "add": this._openEdit(null); break;
+      case "edit": this._openEdit(el.dataset.id); break;
+      case "close": this._sheet = null; break;
+      case "archive": {
+        const archived = !s.form.archived;
+        await this._ws({ type: "homeglow/chore/update", chore_id: s.id, archived, review: !!s.form.review });
+        this._sheet = null;
+        this._showToast(archived ? "Archived. Find it at the bottom of Chores." : "Restored.");
+        break;
+      }
+      case "reviewonly": this._reviewOnly = !this._reviewOnly; break;
+      case "togglearchived": e.preventDefault(); this._showArchived = !this._showArchived; break;
+      case "type": s.form.adhoc = el.dataset.value === "1"; break;
+      case "set": s.form[el.dataset.field] = Number(el.dataset.value); break;
+      case "room": {
+        const r = el.dataset.room;
+        if (s.id) s.form.rooms = [r];
+        else s.form.rooms = s.form.rooms.includes(r) ? s.form.rooms.filter((x) => x !== r) : [...s.form.rooms, r];
+        break;
+      }
+      case "newroom": {
+        const r = (s.form.newRoom || "").trim();
+        if (r) { s.form.rooms = s.id ? [r] : [...new Set([...s.form.rooms, r])]; s.form.newRoom = ""; }
+        break;
+      }
+      case "save": {
+        const f = s.form;
+        const fields = { name: f.name.trim(), minutes: f.minutes, effort: f.effort, longevity_days: f.longevity_days, icon: f.icon.trim(), notes: f.notes.trim(), adhoc: f.adhoc };
+        if (s.id) await this._ws({ type: "homeglow/chore/update", chore_id: s.id, room: f.rooms[0], ...fields });
+        else await this._ws({ type: "homeglow/chore/add", rooms: f.rooms, ...fields });
+        this._sheet = null;
+        this._showToast(s.id ? "Saved." : f.rooms.length > 1 ? `Added ${f.rooms.length} chores.` : "Chore added.");
+        break;
+      }
+      case "delete":
+        if (this._confirm !== "delete") { this._confirm = "delete"; break; }
+        this._confirm = null;
+        await this._ws({ type: "homeglow/chore/delete", chore_id: s.id });
+        this._sheet = null;
+        this._showToast("Deleted.");
+        break;
+      case "rooms":
+        this._sheet = { kind: "rooms", size: this._data.settings.board_size, roomsText: this._data.rooms.join("\n") };
+        break;
+      case "size": s.size = Number(el.dataset.value); break;
+      case "saverooms": {
+        const rooms = s.roomsText.split("\n").map((r) => r.trim()).filter(Boolean);
+        await this._ws({ type: "homeglow/settings", board_size: s.size, rooms });
+        this._sheet = null;
+        this._showToast("Saved.");
+        break;
+      }
+    }
+    this._render();
+  }
+}
+
+const STYLE = `
+  :host { display:block; min-height:100vh; background:var(--primary-background-color); color:var(--primary-text-color);
+    font-family:var(--paper-font-body1_-_font-family, var(--ha-font-family-body, Roboto, sans-serif));
+    --hg-glow: #ffb648; --hg-glow2: #ff7a59; --hg-fresh: var(--success-color, #43a047);
+    --hg-due: var(--warning-color, #ffa600); --hg-overdue: var(--error-color, #db4437); --hg-new: var(--info-color, #039be5);
+    --hg-radius: var(--ha-card-border-radius, 12px); -webkit-tap-highlight-color: transparent; }
+  * { box-sizing:border-box; }
+  button { font:inherit; color:inherit; cursor:pointer; }
+  .toolbar { display:flex; align-items:center; gap:8px; height:var(--header-height, 56px); padding:0 12px 0 4px;
+    background:var(--app-header-background-color, var(--primary-color)); color:var(--app-header-text-color, white);
+    position:sticky; top:0; z-index:3; }
+  .title { flex:1; font-size:20px; display:flex; align-items:center; gap:8px; }
+  .pill { display:flex; align-items:center; gap:4px; padding:4px 10px; border-radius:999px; background:rgba(255,255,255,.18); font-weight:500; }
+  .pill ha-icon { --mdc-icon-size:18px; color:var(--hg-glow); }
+  .tabs { display:flex; gap:4px; padding:8px 12px 0; position:sticky; top:var(--header-height, 56px); z-index:2;
+    background:var(--primary-background-color); border-bottom:1px solid var(--divider-color); }
+  .tabs button { flex:1; max-width:200px; background:none; border:0; padding:12px 8px; font-size:15px; font-weight:500;
+    color:var(--secondary-text-color); border-bottom:3px solid transparent; }
+  .tabs button.active { color:var(--primary-color); border-color:var(--primary-color); }
+  main { padding:16px; max-width:1200px; margin:0 auto; padding-bottom:96px; }
+  .card { background:var(--ha-card-background, var(--card-background-color, #fff)); border-radius:var(--hg-radius);
+    box-shadow:var(--ha-card-box-shadow, none); border:1px solid var(--ha-card-border-color, var(--divider-color, #e0e0e0)); padding:16px; }
+  .muted { color:var(--secondary-text-color); font-size:13px; font-weight:400; }
+  .section-title { font-size:16px; font-weight:500; margin:20px 4px 10px; }
+  .section-title.flat { margin:0 0 12px; }
+  .empty { text-align:center; padding:48px 16px; color:var(--secondary-text-color); line-height:2; }
+  .empty.small { padding:16px; }
+
+  .glow { background:linear-gradient(135deg, color-mix(in srgb, var(--hg-glow) 22%, var(--card-background-color, #fff)), var(--card-background-color, #fff)); }
+  .glow-head { display:flex; justify-content:space-between; align-items:baseline; font-weight:500; }
+  .glow-head b { font-size:28px; }
+  .bar { height:12px; border-radius:6px; background:var(--divider-color, #e0e0e0); overflow:hidden; margin:8px 0; }
+  .bar.small { height:8px; margin:0; flex:1; }
+  .bar span { display:block; height:100%; border-radius:inherit; background:linear-gradient(90deg, var(--hg-glow2), var(--hg-glow)); transition:width .6s ease; }
+
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px, 1fr)); gap:12px; }
+  .chore { display:grid; grid-template-columns:56px 1fr; grid-template-rows:auto auto; gap:4px 14px; text-align:left;
+    min-height:112px; align-items:center; transition:transform .12s ease; position:relative; overflow:hidden; }
+  .chore:active { transform:scale(.97); }
+  .chore.arrive { animation:arrive .9s ease; }
+  @keyframes arrive { 0% { opacity:0; transform:translateY(12px) scale(.96); box-shadow:0 0 0 0 var(--hg-glow); }
+    60% { opacity:1; box-shadow:0 0 0 6px color-mix(in srgb, var(--hg-glow) 40%, transparent); } 100% { transform:none; box-shadow:var(--ha-card-box-shadow, none); } }
+  .chore .ico { grid-row:1 / span 2; }
+  .chore .body { display:flex; flex-direction:column; gap:3px; min-width:0; }
+  .chore .status { grid-column:2; font-size:12px; font-weight:500; }
+  .name { font-size:17px; font-weight:500; line-height:1.25; }
+  .room { font-size:13px; color:var(--secondary-text-color); }
+  .meta { display:flex; align-items:center; gap:12px; font-size:13px; color:var(--secondary-text-color); margin-top:2px; }
+  .meta ha-icon { --mdc-icon-size:16px; margin-right:2px; }
+  .meta span { display:inline-flex; align-items:center; }
+  .dots { gap:3px; } .dots i { width:7px; height:7px; border-radius:50%; background:var(--divider-color, #ddd); }
+  .dots i.on { background:var(--hg-glow2); }
+  .pts { font-weight:600; color:var(--hg-glow2); }
+  .ico { width:56px; height:56px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+    background:color-mix(in srgb, var(--c) 16%, transparent); color:var(--c); --c:var(--hg-fresh); flex-shrink:0; }
+  .ico.small { width:40px; height:40px; } .ico.small ha-icon { --mdc-icon-size:20px; }
+  .ico.anytime { --c:var(--primary-color); } .ico.new { --c:var(--hg-new); } .ico.due { --c:var(--hg-due); } .ico.overdue { --c:var(--hg-overdue); }
+  .status.new { color:var(--hg-new); } .status.due { color:var(--hg-due); } .status.overdue { color:var(--hg-overdue); } .status.fresh { color:var(--hg-fresh); }
+
+  .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:999px; overflow:hidden; margin-bottom:12px; }
+  .seg button { border:0; background:none; padding:10px 18px; font-size:14px; min-height:44px; }
+  .seg button.active { background:var(--primary-color); color:var(--text-primary-color, #fff); }
+  .seg.wide { display:flex; margin-bottom:6px; } .seg.wide button { flex:1; }
+  .anytime-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px; }
+  .mini { display:flex; align-items:center; gap:12px; text-align:left; padding:12px; min-height:68px; }
+  .mini:active { transform:scale(.97); } .mini .body { display:flex; flex-direction:column; gap:2px; min-width:0; } .mini .name { font-size:15px; }
+  .totals { display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; }
+  .stat { display:flex; flex-direction:column; align-items:center; gap:2px; text-align:center; }
+  .stat b { font-size:24px; } .stat span { font-size:13px; color:var(--secondary-text-color); }
+  .lb { display:flex; align-items:center; gap:14px; margin-bottom:10px; }
+  .lb.lead { border-color:var(--hg-glow); box-shadow:0 0 0 2px color-mix(in srgb, var(--hg-glow) 35%, transparent); }
+  .lb .body { flex:1; display:flex; flex-direction:column; gap:2px; min-width:0; }
+  .rank { font-size:24px; width:32px; text-align:center; font-weight:600; }
+  .score { font-size:26px; font-weight:600; color:var(--hg-glow2); text-align:right; }
+  .score small { font-size:12px; margin-left:3px; color:var(--secondary-text-color); font-weight:400; }
+  .avatar { border-radius:50%; object-fit:cover; display:inline-flex; align-items:center; justify-content:center;
+    background:var(--primary-color); color:var(--text-primary-color, #fff); font-weight:600; flex-shrink:0; }
+  .two { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-top:20px; }
+  .roomrow { display:grid; grid-template-columns:minmax(90px, 40%) 1fr 44px; gap:10px; align-items:center; margin:10px 0; font-size:14px; }
+  .roomrow b { text-align:right; font-weight:500; }
+  .recent { display:flex; align-items:center; gap:10px; padding:8px 0; border-bottom:1px solid var(--divider-color); font-size:14px; }
+  .recent:last-child { border-bottom:0; } .recent .body { flex:1; }
+  .icon-btn { background:none; border:0; min-width:44px; min-height:44px; border-radius:22px; color:var(--secondary-text-color); font-size:13px; }
+  .icon-btn.danger { color:var(--hg-overdue); font-weight:600; }
+
+  .actions { display:flex; gap:10px; flex-wrap:wrap; }
+  .list { padding:4px 0; }
+  .row { display:flex; align-items:center; gap:12px; width:100%; background:none; border:0; text-align:left; padding:10px 16px; min-height:60px; }
+  .row + .row { border-top:1px solid var(--divider-color); }
+  .row .body { flex:1; display:flex; flex-direction:column; gap:2px; } .row .name { font-size:15px; }
+  .row.archived { opacity:.55; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:2px 8px; border-radius:10px; margin-left:6px; vertical-align:middle;
+    background:color-mix(in srgb, var(--hg-glow) 25%, transparent); color:var(--primary-text-color); }
+  .banner { display:flex; align-items:center; gap:12px; margin-top:14px; border-color:var(--hg-glow); }
+  .banner > ha-icon { color:var(--hg-glow); flex-shrink:0; } .banner .body { flex:1; display:flex; flex-direction:column; gap:2px; }
+  .archived-box summary { cursor:pointer; list-style:none; } .archived-box summary::before { content:"▸ "; } .archived-box[open] summary::before { content:"▾ "; }
+  .chore { cursor:pointer; } .chore .body { padding-right:28px; }
+  .edit-btn { position:absolute; top:6px; right:6px; width:40px; height:40px; border-radius:20px; border:0; background:none;
+    color:var(--secondary-text-color); display:flex; align-items:center; justify-content:center; opacity:.7; }
+  .edit-btn ha-icon { --mdc-icon-size:18px; } .edit-btn:hover { opacity:1; background:var(--secondary-background-color); }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--divider-color); }
+  .dot.fresh { background:var(--hg-fresh); } .dot.due { background:var(--hg-due); } .dot.overdue { background:var(--hg-overdue); } .dot.new { background:var(--hg-new); }
+
+  .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:44px; padding:0 16px;
+    border-radius:22px; border:1px solid var(--divider-color); background:var(--card-background-color, #fff); font-size:14px; font-weight:500; }
+  .btn.primary { background:var(--primary-color); color:var(--text-primary-color, #fff); border-color:transparent; }
+  .btn.primary:disabled { opacity:.4; cursor:default; }
+  .btn.big { min-height:52px; font-size:16px; padding:0 22px; border-radius:26px; }
+  .btn.wide { width:100%; margin-top:18px; }
+  .btn.danger { color:#fff; background:var(--hg-overdue); border-color:transparent; }
+  .row-btns { display:flex; gap:10px; margin-top:10px; } .row-btns .btn { flex:1; }
+
+  .scrim { position:fixed; inset:0; background:rgba(0,0,0,.45); z-index:10; animation:fade .2s; }
+  .sheet { position:fixed; z-index:11; left:50%; bottom:0; transform:translateX(-50%); width:min(640px, 100%); max-height:92vh; overflow:auto;
+    background:var(--card-background-color, #fff); border-radius:20px 20px 0 0; padding:20px 20px calc(20px + env(safe-area-inset-bottom));
+    animation:up .22s ease; box-shadow:0 -4px 24px rgba(0,0,0,.25); }
+  @media (min-width:800px) and (min-height:600px) { .sheet { bottom:auto; top:50%; transform:translate(-50%,-50%); border-radius:20px; animation:fade .2s; } }
+  @keyframes up { from { transform:translate(-50%, 100%); } } @keyframes fade { from { opacity:0; } }
+  .sheet-head { display:flex; gap:14px; align-items:center; margin-bottom:8px; }
+  .sheet-title { font-size:20px; font-weight:500; margin-bottom:4px; }
+  .notes { background:var(--secondary-background-color, #f5f5f5); padding:10px 12px; border-radius:10px; font-size:14px; margin:8px 0; white-space:pre-wrap; }
+  .label { display:block; font-size:14px; font-weight:500; margin:18px 0 8px; }
+  summary.label { cursor:pointer; }
+  .people { display:flex; flex-wrap:wrap; gap:12px; }
+  .person { display:flex; flex-direction:column; align-items:center; gap:6px; background:none; border:2px solid transparent;
+    border-radius:16px; padding:10px; min-width:96px; font-size:14px; transition:all .12s; }
+  .person .avatar { opacity:.55; transition:opacity .12s; }
+  .person.on { border-color:var(--primary-color); background:color-mix(in srgb, var(--primary-color) 10%, transparent); font-weight:600; }
+  .person.on .avatar { opacity:1; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .chip { min-height:40px; padding:0 14px; border-radius:20px; border:1px solid var(--divider-color); background:none; font-size:14px; }
+  .chip.on { background:var(--primary-color); color:var(--text-primary-color, #fff); border-color:transparent; }
+  .input { width:100%; min-height:48px; padding:10px 14px; border-radius:10px; border:1px solid var(--divider-color);
+    background:var(--secondary-background-color, transparent); color:var(--primary-text-color); font:inherit; font-size:16px; }
+  textarea.input { resize:vertical; margin-top:8px; }
+  .input.tiny { width:76px; min-height:40px; padding:6px 10px; }
+  .inline { display:flex; gap:8px; align-items:center; margin-top:8px; }
+  .toggle { display:flex; gap:10px; align-items:center; margin-top:18px; font-size:14px; min-height:44px; }
+  .toggle input { width:22px; height:22px; }
+  .preview { margin-top:14px; } .center { text-align:center; margin-top:8px; }
+
+  .toast { position:fixed; left:50%; bottom:calc(24px + env(safe-area-inset-bottom)); transform:translateX(-50%); z-index:20;
+    display:flex; align-items:center; gap:16px; padding:12px 12px 12px 20px; border-radius:28px; background:#323232; color:#fff;
+    box-shadow:0 4px 16px rgba(0,0,0,.3); animation:fade .2s; max-width:calc(100% - 32px); font-size:15px; }
+  .toast button { background:none; border:0; color:var(--hg-glow); font-weight:600; min-height:40px; padding:0 12px; }
+
+  @media (max-width:600px) {
+    main { padding:12px; } .grid { grid-template-columns:1fr; gap:10px; } .chore { min-height:96px; }
+    .totals { gap:8px; } .stat b { font-size:20px; } .two { grid-template-columns:1fr; }
+  }
+  @media (min-width:1000px) { .name { font-size:18px; } }
+`;
+
+customElements.define("homeglow-panel", HomeglowPanel);

@@ -1,0 +1,210 @@
+"""Unit tests for the pure picking/points/stats logic (no Home Assistant needed)."""
+
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+import random
+
+spec = importlib.util.spec_from_file_location(
+    "logic", Path(__file__).parents[1] / "custom_components/homeglow/logic.py"
+)
+logic = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(logic)
+
+NOW = datetime(2026, 12, 4, 20, 0, tzinfo=timezone.utc)
+ME = [{"id": "person.alex", "name": "Alex"}]
+
+
+def seeded():
+    data = logic.empty_data()
+    logic.seed(data, NOW)
+    return data
+
+
+def test_board_starts_with_five_and_spreads_rooms():
+    data = seeded()
+    assert len(data["board"]) == 5
+    rooms = [data["chores"][c]["room"] for c in data["board"]]
+    # Nothing done yet, so a fresh board should be five different rooms.
+    assert len(set(rooms)) == 5
+
+
+def test_completing_replaces_one_for_one():
+    data = seeded()
+    rng = random.Random(1)
+    done = data["board"][:3]
+    for cid in done:
+        logic.complete(data, cid, ME, NOW, rng)
+    assert len(data["board"]) == 5
+    assert not set(done) & set(data["board"])
+    assert len(data["history"]) == 3
+
+
+def test_fresh_chores_rank_below_due_ones():
+    data = logic.empty_data()
+    a = logic.add_chore(data, {"name": "A", "room": "X", "longevity_days": 7}, NOW)
+    b = logic.add_chore(data, {"name": "B", "room": "X", "longevity_days": 7}, NOW)
+    data["settings"]["board_size"] = 1
+    a["last_done"] = (NOW - timedelta(days=1)).isoformat()  # fresh
+    b["last_done"] = (NOW - timedelta(days=10)).isoformat()  # due
+    data["board"] = []
+    logic.fill_board(data, NOW, random.Random(0))
+    assert data["board"] == [b["id"]]
+
+
+def test_board_still_fills_when_nothing_is_due():
+    data = seeded()
+    for c in data["chores"].values():
+        c["last_done"] = NOW.isoformat()
+    data["board"] = []
+    logic.fill_board(data, NOW)
+    assert len(data["board"]) == 5
+
+
+def test_not_required_pushes_back_without_stats():
+    data = seeded()
+    cid = data["board"][0]
+    logic.not_required(data, cid, NOW)
+    assert cid not in data["board"] and len(data["board"]) == 5
+    assert logic.chore_view(data["chores"][cid], NOW)["snoozed"]
+    assert data["history"] == [] and logic.leaderboard(data, NOW, "all") == []
+    # Weekly chore comes back after half a week, not before.
+    data["chores"][cid]["longevity_days"] = 7
+    logic.not_required(data, cid, NOW)
+    assert logic.chore_view(data["chores"][cid], NOW + timedelta(days=3))["snoozed"]
+    assert not logic.chore_view(data["chores"][cid], NOW + timedelta(days=4))["snoozed"]
+
+
+def test_undo_restores_last_done_and_points():
+    data = seeded()
+    cid = data["board"][0]
+    entry = logic.complete(data, cid, ME, NOW)
+    assert data["chores"][cid]["last_done"] == NOW.isoformat()
+    assert logic.undo(data, entry["id"], NOW)
+    assert data["chores"][cid]["last_done"] is None
+    assert data["history"] == []
+
+
+def test_points_and_shared_split():
+    assert logic.points_for({"minutes": 15, "effort": 3}) == 6
+    assert logic.points_for({"minutes": 5, "effort": 1}) == 1
+    data = seeded()
+    cid = data["board"][0]
+    pts = logic.points_for(data["chores"][cid])
+    two = ME + [{"id": "person.sam", "name": "Sam"}]
+    logic.complete(data, cid, two, NOW)
+    board = logic.leaderboard(data, NOW, "week")
+    assert {r["id"] for r in board} == {"person.alex", "person.sam"}
+    assert all(r["points"] == round(pts / 2, 1) for r in board)
+
+
+def test_leaderboard_periods_and_streak():
+    data = seeded()
+    ids = list(data["chores"])
+    logic.complete(data, ids[0], ME, NOW - timedelta(days=40))
+    logic.complete(data, ids[1], ME, NOW - timedelta(days=1))
+    logic.complete(data, ids[2], ME, NOW)
+    week = logic.leaderboard(data, NOW, "week")[0]
+    allt = logic.leaderboard(data, NOW, "all")[0]
+    assert allt["chores"] == 3
+    assert week["chores"] == 2  # 4 Dec 2026 is a Friday, so yesterday counts
+    assert week["streak"] == 2
+
+
+def test_glow_and_stats_shape():
+    data = seeded()
+    assert logic.glow(data, NOW)["overall"] == 0  # nothing done yet
+    for cid in list(data["chores"]):
+        data["chores"][cid]["last_done"] = NOW.isoformat()
+    assert logic.glow(data, NOW)["overall"] == 100
+    s = logic.stats(data, NOW, "month")
+    assert set(s) == {"period", "leaderboard", "glow", "totals", "recent"}
+
+
+def test_archived_and_deleted_chores_leave_board():
+    data = seeded()
+    cid = data["board"][0]
+    logic.update_chore(data, cid, {"archived": True}, NOW)
+    assert cid not in data["board"]
+    cid2 = data["board"][0]
+    logic.delete_chore(data, cid2, NOW)
+    assert cid2 not in data["board"] and len(data["board"]) == 5
+
+
+def test_validation():
+    data = logic.empty_data()
+    try:
+        logic.add_chore(data, {"name": "  "}, NOW)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("blank name accepted")
+    c = logic.add_chore(data, {"name": "X", "effort": 99, "minutes": 0}, NOW)
+    assert c["effort"] == 5 and c["minutes"] == 1
+
+
+def test_add_same_chore_to_several_rooms():
+    data = logic.empty_data()
+    made = logic.add_chores(data, {"name": "Hoover carpet"}, ["Living Room", "Landing"], NOW)
+    assert [c["room"] for c in made] == ["Living Room", "Landing"]
+    assert logic.all_rooms(data)[:2] == ["Kitchen", "Hallway"]
+
+
+def test_adhoc_chores_never_surface_but_score():
+    data = seeded()
+    adhoc = [c for c in data["chores"].values() if c.get("adhoc")]
+    assert adhoc and not {c["id"] for c in adhoc} & set(data["board"])
+    view = logic.board_view(data, NOW)
+    assert {c["id"] for c in view["anytime"]} == {c["id"] for c in adhoc}
+    before = list(data["board"])
+    logic.complete(data, adhoc[0]["id"], ME, NOW)
+    assert data["board"] == before  # board untouched
+    assert logic.leaderboard(data, NOW, "week")[0]["chores"] == 1
+    # Ad-hoc chores don't drag the house glow down.
+    assert all(r["room"] != "Outside" for r in logic.glow(data, NOW)["rooms"])
+
+
+def test_board_mix_quick_win_and_one_big_job():
+    for seed_ in range(20):
+        data = seeded()
+        data["board"] = []
+        logic.fill_board(data, NOW, random.Random(seed_))
+        board = [data["chores"][c] for c in data["board"]]
+        assert any(logic.is_quick(c) for c in board)
+        assert sum(logic.is_big(c) for c in board) <= 1
+
+
+def test_overdue_bonus():
+    data = seeded()
+    cid = data["board"][0]
+    chore = data["chores"][cid]
+    chore["last_done"] = (NOW - timedelta(days=chore["longevity_days"] * 3)).isoformat()
+    entry = logic.complete(data, cid, ME, NOW)
+    assert entry["bonus"] == round(logic.points_for(chore) * 0.5)
+
+
+def test_import_once_flags_review_and_archive():
+    kitchen = logic.SEED_CHORES
+    data = logic.empty_data()
+    added = logic.import_chores(data, kitchen, NOW)
+    assert len(added) == len(kitchen) and all(c["review"] for c in added)
+    assert sum(c["adhoc"] for c in added) == 3
+    assert len(data["board"]) == 5
+    # Re-import is a no-op; a deleted chore doesn't come back.
+    victim = added[0]["id"]
+    logic.delete_chore(data, victim, NOW)
+    assert logic.import_chores(data, kitchen, NOW) == []
+    assert victim not in data["chores"]
+    # Editing clears the review flag; archiving takes it off the board.
+    cid = data["board"][0]
+    logic.update_chore(data, cid, {"longevity_days": 10}, NOW)
+    assert data["chores"][cid]["review"] is False
+    logic.update_chore(data, cid, {"archived": True}, NOW)
+    assert cid not in data["board"] and len(data["board"]) == 5
+
+
+def test_migrate_paused_to_archived():
+    data = logic.empty_data()
+    data["chores"]["x"] = {"id": "x", "name": "X", "paused": True}
+    logic.migrate(data)
+    assert data["chores"]["x"]["archived"] is True and "paused" not in data["chores"]["x"]

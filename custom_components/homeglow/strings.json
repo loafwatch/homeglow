@@ -1,0 +1,16 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Homeglow",
+        "description": "Adds a Homeglow chores panel to the sidebar for everyone in the house.",
+        "data": {
+          "seed": "Add some starter chores if you haven't got a chore list yet"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Homeglow is already set up."
+    }
+  }
+}
