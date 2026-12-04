@@ -620,7 +620,16 @@ class HomeglowPanel extends HTMLElement {
 }
 
 const STYLE = `
-  :host([embedded]) { min-height:100%; } :host([embedded]) .toolbar { display:none; } :host([embedded]) .tabs { top:0; }
+  :host([embedded]) { min-height:100%; } :host([embedded]) .toolbar { display:none; }
+  /* Embedded in another panel (e.g. a wall-tablet app): pill tabs and label-style headings,
+     so it sits naturally among that app's pages. The host app can set --hg-primary-bg. */
+  :host([embedded]) .tabs { top:0; justify-content:center; gap:8px; padding:12px; border-bottom:0; background:var(--primary-background-color); }
+  :host([embedded]) .tabs button { flex:none; max-width:none; padding:8px 18px; border-radius:999px; border:0;
+    background:var(--secondary-background-color); color:var(--secondary-text-color); font-size:14px; }
+  :host([embedded]) .tabs button.active { background:var(--hg-primary-bg, var(--primary-color)); color:var(--text-primary-color, #fff); }
+  :host([embedded]) main { padding:8px 28px 124px; }
+  :host([embedded]) .section-title { font-size:12px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--primary-color); }
+  :host([embedded]) .section-title .muted { text-transform:none; letter-spacing:0; font-weight:400; }
   :host { display:block; min-height:100vh; background:var(--primary-background-color); color:var(--primary-text-color);
     font-family:var(--paper-font-body1_-_font-family, var(--ha-font-family-body, Roboto, sans-serif));
     --hg-glow: #ffb648; --hg-glow2: #ff7a59; --hg-fresh: var(--success-color, #43a047);
@@ -681,7 +690,7 @@ const STYLE = `
 
   .seg { display:inline-flex; border:1px solid var(--divider-color); border-radius:999px; overflow:hidden; margin-bottom:12px; }
   .seg button { border:0; background:none; padding:10px 18px; font-size:14px; min-height:44px; }
-  .seg button.active { background:var(--primary-color); color:var(--text-primary-color, #fff); }
+  .seg button.active { background:var(--hg-primary-bg, var(--primary-color)); color:var(--text-primary-color, #fff); }
   .seg.wide { display:flex; margin-bottom:6px; } .seg.wide button { flex:1; }
   .anytime-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px; }
   .mini { display:flex; align-items:center; gap:12px; text-align:left; padding:12px; min-height:68px; }
@@ -725,7 +734,7 @@ const STYLE = `
 
   .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:44px; padding:0 16px;
     border-radius:22px; border:1px solid var(--divider-color); background:var(--card-background-color, #fff); font-size:14px; font-weight:500; }
-  .btn.primary { background:var(--primary-color); color:var(--text-primary-color, #fff); border-color:transparent; }
+  .btn.primary { background:var(--hg-primary-bg, var(--primary-color)); color:var(--text-primary-color, #fff); border-color:transparent; }
   .btn.primary:disabled { opacity:.4; cursor:default; }
   .btn.big { min-height:52px; font-size:16px; padding:0 22px; border-radius:26px; }
   .btn.wide { width:100%; margin-top:18px; }
@@ -751,7 +760,7 @@ const STYLE = `
   .person.on .avatar { opacity:1; }
   .chips { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   .chip { min-height:40px; padding:0 14px; border-radius:20px; border:1px solid var(--divider-color); background:none; font-size:14px; }
-  .chip.on { background:var(--primary-color); color:var(--text-primary-color, #fff); border-color:transparent; }
+  .chip.on { background:var(--hg-primary-bg, var(--primary-color)); color:var(--text-primary-color, #fff); border-color:transparent; }
   .input { width:100%; min-height:48px; padding:10px 14px; border-radius:10px; border:1px solid var(--divider-color);
     background:var(--secondary-background-color, transparent); color:var(--primary-text-color); font:inherit; font-size:16px; }
   textarea.input { resize:vertical; margin-top:8px; }
