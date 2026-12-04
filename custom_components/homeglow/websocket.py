@@ -153,6 +153,7 @@ async def ws_delete(hass, connection, msg) -> None:
         vol.Required("type"): "homeglow/settings",
         vol.Optional("board_size"): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
         vol.Optional("rooms"): [vol.All(str, vol.Length(min=1, max=40))],
+        vol.Optional("hidden_people"): [str],
     }
 )
 @websocket_api.async_response
@@ -160,6 +161,8 @@ async def ws_settings(hass, connection, msg) -> None:
     def apply(data: dict[str, Any], now) -> dict[str, Any]:
         if "board_size" in msg:
             data["settings"]["board_size"] = msg["board_size"]
+        if "hidden_people" in msg:
+            data["settings"]["hidden_people"] = list(dict.fromkeys(msg["hidden_people"]))
         if "rooms" in msg:
             data["settings"]["rooms"] = list(dict.fromkeys(r.strip() for r in msg["rooms"]))
         logic.fill_board(data, now)

@@ -112,6 +112,12 @@ class HomeglowPanel extends HTMLElement {
   // ------------------------------------------------------------ people
 
   get _people() {
+    const hidden = new Set(this._data?.settings?.hidden_people || []);
+    return this._allPeople.filter((p) => !hidden.has(p.id));
+  }
+
+  /** Every HA person, including ones hidden from Homeglow (for the settings sheet). */
+  get _allPeople() {
     const people = Object.values(this._hass.states)
       .filter((s) => s.entity_id.startsWith("person."))
       .map((s) => ({
@@ -327,7 +333,7 @@ class HomeglowPanel extends HTMLElement {
     return `
       <div class="actions">
         <button class="btn primary big" data-action="add"><ha-icon icon="mdi:plus"></ha-icon> Add chore</button>
-        <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Rooms & board</button>
+        <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Settings</button>
       </div>
       ${banner}
       ${groups || '<div class="empty">No chores yet. Add one above.</div>'}
@@ -428,11 +434,16 @@ class HomeglowPanel extends HTMLElement {
   _roomsSheet(s) {
     const sizes = [3, 4, 5, 6, 7, 8].map((n) => `<button class="chip ${s.size === n ? "on" : ""}" data-action="size" data-value="${n}">${n}</button>`).join("");
     return `
-      <div class="sheet-title">Rooms & board</div>
+      <div class="sheet-title">Settings</div>
       <label class="label">Chores on the board at once</label>
       <div class="chips">${sizes}</div>
       <label class="label">Rooms <span class="muted">One per line, in the order you like</span></label>
       <textarea class="input" rows="10" data-field="roomsText">${esc(s.roomsText)}</textarea>
+      <label class="label">People <span class="muted">Tap to hide someone, e.g. a shared tablet account. People come from Home Assistant.</span></label>
+      <div class="people">${this._allPeople.map((p) => `
+        <button class="person ${s.hidden.includes(p.id) ? "" : "on"}" data-action="hideperson" data-id="${esc(p.id)}">
+          ${this._avatar(p, 56)}<span>${esc(p.name)}</span><span class="muted">${s.hidden.includes(p.id) ? "Hidden" : "Taking part"}</span>
+        </button>`).join("")}</div>
       <button class="btn primary big wide" data-action="saverooms">Save</button>
       <div class="row-btns"><button class="btn" data-action="close">Cancel</button></div>`;
   }
@@ -588,12 +599,17 @@ class HomeglowPanel extends HTMLElement {
         this._showToast("Deleted.");
         break;
       case "rooms":
-        this._sheet = { kind: "rooms", size: this._data.settings.board_size, roomsText: this._data.rooms.join("\n") };
+        this._sheet = { kind: "rooms", size: this._data.settings.board_size, roomsText: this._data.rooms.join("\n"), hidden: [...(this._data.settings.hidden_people || [])] };
         break;
+      case "hideperson": {
+        const id = el.dataset.id;
+        s.hidden = s.hidden.includes(id) ? s.hidden.filter((x) => x !== id) : [...s.hidden, id];
+        break;
+      }
       case "size": s.size = Number(el.dataset.value); break;
       case "saverooms": {
         const rooms = s.roomsText.split("\n").map((r) => r.trim()).filter(Boolean);
-        await this._ws({ type: "homeglow/settings", board_size: s.size, rooms });
+        await this._ws({ type: "homeglow/settings", board_size: s.size, rooms, hidden_people: s.hidden });
         this._sheet = null;
         this._showToast("Saved.");
         break;
@@ -604,6 +620,7 @@ class HomeglowPanel extends HTMLElement {
 }
 
 const STYLE = `
+  :host([embedded]) { min-height:100%; } :host([embedded]) .toolbar { display:none; } :host([embedded]) .tabs { top:0; }
   :host { display:block; min-height:100vh; background:var(--primary-background-color); color:var(--primary-text-color);
     font-family:var(--paper-font-body1_-_font-family, var(--ha-font-family-body, Roboto, sans-serif));
     --hg-glow: #ffb648; --hg-glow2: #ff7a59; --hg-fresh: var(--success-color, #43a047);
@@ -756,4 +773,4 @@ const STYLE = `
   @media (min-width:1000px) { .name { font-size:18px; } }
 `;
 
-customElements.define("homeglow-panel", HomeglowPanel);
+if (!customElements.get("homeglow-panel")) customElements.define("homeglow-panel", HomeglowPanel);
