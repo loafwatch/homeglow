@@ -13,7 +13,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import logic
-from .const import SIGNAL_UPDATED, STORAGE_KEY, STORAGE_VERSION
+from .const import SIGNAL_UPDATED, STORAGE_KEY, STORAGE_VERSION, VERSION
 
 
 class HomeglowStore:
@@ -52,7 +52,7 @@ class HomeglowStore:
     def board(self) -> dict[str, Any]:
         if logic.fill_board(self.data, dt_util.utcnow()):
             self._store.async_delay_save(lambda: self.data, 1)
-        return logic.board_view(self.data, dt_util.now())
+        return {**logic.board_view(self.data, dt_util.now()), "version": VERSION}
 
     def stats(self, period: str) -> dict[str, Any]:
         return logic.stats(self.data, dt_util.now(), period)

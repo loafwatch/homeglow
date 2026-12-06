@@ -29,6 +29,8 @@ async def test_setup_and_websocket_flow(hass, hass_ws_client):
     await ws.send_json({"id": 2, "type": "homeglow/board"})
     board = (await ws.receive_json())["result"]
     assert len(board["board"]) == 5 and board["anytime"]
+    from custom_components.homeglow.const import VERSION
+    assert board["version"] == VERSION
 
     first = board["board"][0]["id"]
     await ws.send_json({"id": 3, "type": "homeglow/complete", "chore_id": first,

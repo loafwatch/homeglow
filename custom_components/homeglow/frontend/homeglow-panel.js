@@ -1,5 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
+// Keep in step with const.py VERSION (a test checks this).
+const VERSION = "0.11.2";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -68,10 +70,13 @@ class HomeglowPanel extends HTMLElement {
 
   disconnectedCallback() {
     if (this._unsub) { this._unsub.then((u) => u()).catch(() => {}); this._unsub = null; }
+    if (this._onReady) { this._hass?.connection?.removeEventListener("ready", this._onReady); this._onReady = null; }
   }
 
   connectedCallback() {
-    if (this._hass && !this._unsub && this._shell) this._subscribe();
+    // Coming back to the page (e.g. another tab on a wall tablet): catch up on
+    // anything that changed while we weren't listening.
+    if (this._hass && !this._unsub && this._shell) { this._subscribe(); this._refresh(); }
   }
 
   async _init() {
@@ -82,12 +87,31 @@ class HomeglowPanel extends HTMLElement {
 
   _subscribe() {
     this._unsub = this._hass.connection.subscribeMessage(() => this._refresh(), { type: "homeglow/subscribe" });
+    // After Home Assistant restarts (e.g. to install an update) the connection
+    // comes back by itself; fetch again so the board and version are current.
+    if (!this._onReady && this._hass.connection.addEventListener) {
+      this._onReady = () => this._refresh();
+      this._hass.connection.addEventListener("ready", this._onReady);
+    }
+  }
+
+  _checkVersion(server) {
+    // A long-running screen keeps the old panel code after an update. Reload
+    // once so it picks up the new version (the module URL carries ?v=).
+    if (!server || server === VERSION) return;
+    const key = "homeglow-reloaded-for";
+    try {
+      if (sessionStorage.getItem(key) === server) return;
+      sessionStorage.setItem(key, server);
+    } catch (e) { return; }
+    location.reload();
   }
 
   async _refresh() {
     try {
       const before = new Set((this._data?.board || []).map((c) => c.id));
       this._data = await this._hass.callWS({ type: "homeglow/board" });
+      this._checkVersion(this._data.version);
       if (before.size) {
         for (const c of this._data.board) if (!before.has(c.id)) this._arrived.add(c.id);
       }
