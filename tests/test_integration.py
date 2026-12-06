@@ -57,13 +57,27 @@ async def test_setup_and_websocket_flow(hass, hass_ws_client):
         msg = await ws.receive_json()
     assert msg["result"]["leaderboard"][0]["chores"] == 1
 
-    await ws.send_json({"id": 8, "type": "homeglow/settings", "hidden_people": ["person.tablet"]})
+    # Two of five cleared: no refresh yet, and nothing new was dealt.
+    await ws.send_json({"id": 7, "type": "homeglow/refresh"})
+    msg = await ws.receive_json()
+    while msg.get("type") == "event":
+        msg = await ws.receive_json()
+    assert not msg["success"] and msg["error"]["code"] == "invalid"
+    await ws.send_json({"id": 70, "type": "homeglow/board"})
+    msg = await ws.receive_json()
+    while msg.get("type") == "event":
+        msg = await ws.receive_json()
+    now_board = msg["result"]
+    assert [c["id"] for c in now_board["board"]] == [c["id"] for c in board["board"]]
+    assert sum(1 for c in now_board["board"] if c["cleared"]) == 2 and not now_board["round_done"]
+
+    await ws.send_json({"id": 80, "type": "homeglow/settings", "hidden_people": ["person.tablet"]})
     msg = await ws.receive_json()
     while msg.get("type") == "event":
         msg = await ws.receive_json()
     assert msg["result"]["hidden_people"] == ["person.tablet"]
 
-    await ws.send_json({"id": 9, "type": "homeglow/chore/update", "chore_id": "nope", "name": "x"})
+    await ws.send_json({"id": 90, "type": "homeglow/chore/update", "chore_id": "nope", "name": "x"})
     msg = await ws.receive_json()
     assert not msg["success"] and msg["error"]["code"] == "not_found"
 

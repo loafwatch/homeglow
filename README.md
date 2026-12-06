@@ -2,13 +2,14 @@
 
 A light, fair household chores panel for Home Assistant.
 
-Homeglow shows a handful of chores at a time. Tick one off, say who did it, and another one takes its place. There are no deadlines. It just keeps nudging the forgotten jobs (dust the picture frames, wipe the skirting boards) round the whole house so everything gets a turn.
+Homeglow shows a handful of chores at a time. Tick them off, say who did it, and once all of them are cleared, tap **Refresh list** for the next lot. Nothing new appears until the list is finished, so nobody can dodge a chore by picking the ones they like. There are no deadlines. It just keeps nudging the forgotten jobs (dust the picture frames, wipe the skirting boards) round the whole house so everything gets a turn.
 
 ## What's in it
 
 - **Today**: the chore board (5 by default) plus **Anytime chores**: everyday jobs like the dishwasher or mowing the lawn. You can always log those for points, but they never go on the board.
 - **Done sheet**: tap a chore, tap who did it (tap two people to share the points), then tap Done. An Undo shows for 6 seconds afterwards.
-- **Not required**: for when a chore doesn't need doing yet. It goes off the board for half its "how often" time (at least a day). It earns no points and doesn't show in stats.
+- **Rounds**: done chores stay on the list, ticked off, until every one is cleared. Then a **Refresh list** button deals the next set. Tap a ticked-off chore to undo it.
+- **Not required**: for when a chore doesn't need doing yet. It counts as cleared for this round and stays out of new lists for half its "how often" time (at least a day). It earns no points and doesn't show in stats.
 - **Leaderboard**: week, month or all time. Shows points, chores done, time spent, streaks, each person's favourite room, room-by-room "glow", and recent activity (each entry can be undone with two taps).
 - **Chores**: add, edit, archive or delete chores, grouped by room. Archived chores sit in a collapsed list at the bottom and can be restored any time. Chores loaded from a house list show a **Check me** badge until someone opens and saves them, because their time, effort and frequency are guesses. You can also edit any chore straight from Today using the pencil on its card. When you add a chore you can pick several rooms at once (e.g. "Hoover carpet" for Living Room, Landing and Office), and you get one chore per room. **Settings** lets you edit the room list, choose how many chores show at once, and hide people.
 - **House glow**: the share of surfacing chores that are still within their "how often" time. It's shown in the header and on the Today tab.

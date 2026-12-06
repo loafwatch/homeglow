@@ -171,9 +171,23 @@ async def ws_settings(hass, connection, msg) -> None:
     await _run(connection, msg, _store(hass).mutate(apply, dt_util.utcnow()))
 
 
+@websocket_api.websocket_command({vol.Required("type"): "homeglow/refresh"})
+@websocket_api.async_response
+async def ws_refresh(hass, connection, msg) -> None:
+    await _run(connection, msg, _store(hass).mutate(logic.refresh, dt_util.utcnow()))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "homeglow/unclear", vol.Required("chore_id"): str}
+)
+@websocket_api.async_response
+async def ws_unclear(hass, connection, msg) -> None:
+    await _run(connection, msg, _store(hass).mutate(logic.unclear, msg["chore_id"], dt_util.utcnow()))
+
+
 COMMANDS = (
     ws_board, ws_stats, ws_subscribe, ws_complete, ws_undo, ws_not_required,
-    ws_add, ws_update, ws_delete, ws_settings,
+    ws_add, ws_update, ws_delete, ws_settings, ws_refresh, ws_unclear,
 )
 
 
