@@ -44,24 +44,25 @@ def test_board_holds_until_round_cleared_then_refreshes():
     view = logic.board_view(data, NOW)
     assert [c["cleared"]["how"] for c in view["board"][:4]] == ["done"] * 4
     assert view["board"][4]["cleared"] is None and not view["round_done"]
-    # Not required counts as cleared too.
-    logic.not_required(data, first[4], NOW)
+    # Not required swaps the chore for a new one straight away, mid-round.
+    logic.not_required(data, first[4], NOW, rng)
+    assert first[4] not in data["board"] and len(data["board"]) == 5
+    assert data["board"][:4] == first[:4] and not logic.round_done(data)
+    swapped = data["board"][4]
+    logic.complete(data, swapped, ME, NOW, rng)
     assert logic.round_done(data) and logic.board_view(data, NOW)["round_done"]
     logic.refresh(data, NOW, rng)
-    assert len(data["board"]) == 5 and not set(first) & set(data["board"])
+    assert len(data["board"]) == 5 and not (set(first) | {swapped}) & set(data["board"])
     assert data["cleared"] == {}
-    assert len(data["history"]) == 4
+    assert len(data["history"]) == 5
 
 
-def test_undo_and_unclear_put_chore_back_in_round():
+def test_undo_puts_chore_back_in_round():
     data = seeded()
-    a, b = data["board"][:2]
+    a = data["board"][0]
     entry = logic.complete(data, a, ME, NOW)
-    logic.not_required(data, b, NOW)
     logic.undo(data, entry["id"], NOW)
-    logic.unclear(data, b, NOW)
-    assert data["cleared"] == {}
-    assert not logic.chore_view(data["chores"][b], NOW)["snoozed"]
+    assert data["cleared"] == {} and a in data["board"]
 
 
 def test_anytime_completion_does_not_touch_round():
@@ -96,7 +97,7 @@ def test_not_required_pushes_back_without_stats():
     data = seeded()
     cid = data["board"][0]
     logic.not_required(data, cid, NOW)
-    assert cid in data["board"] and data["cleared"][cid]["how"] == "not_required"
+    assert cid not in data["board"] and len(data["board"]) == 5
     assert logic.chore_view(data["chores"][cid], NOW)["snoozed"]
     assert data["history"] == [] and logic.leaderboard(data, NOW, "all") == []
     # Weekly chore comes back after half a week, not before.

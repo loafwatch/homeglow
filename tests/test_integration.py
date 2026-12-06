@@ -57,7 +57,7 @@ async def test_setup_and_websocket_flow(hass, hass_ws_client):
         msg = await ws.receive_json()
     assert msg["result"]["leaderboard"][0]["chores"] == 1
 
-    # Two of five cleared: no refresh yet, and nothing new was dealt.
+    # One done, one swapped out as not required: no refresh yet.
     await ws.send_json({"id": 7, "type": "homeglow/refresh"})
     msg = await ws.receive_json()
     while msg.get("type") == "event":
@@ -68,8 +68,9 @@ async def test_setup_and_websocket_flow(hass, hass_ws_client):
     while msg.get("type") == "event":
         msg = await ws.receive_json()
     now_board = msg["result"]
-    assert [c["id"] for c in now_board["board"]] == [c["id"] for c in board["board"]]
-    assert sum(1 for c in now_board["board"] if c["cleared"]) == 2 and not now_board["round_done"]
+    ids = [c["id"] for c in now_board["board"]]
+    assert len(ids) == 5 and board["board"][1]["id"] not in ids and ids[0] == board["board"][0]["id"]
+    assert sum(1 for c in now_board["board"] if c["cleared"]) == 1 and not now_board["round_done"]
 
     await ws.send_json({"id": 80, "type": "homeglow/settings", "hidden_people": ["person.tablet"]})
     msg = await ws.receive_json()

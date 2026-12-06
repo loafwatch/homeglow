@@ -598,7 +598,7 @@ class HomeglowPanel extends HTMLElement {
         this._sheet = null;
         this._render();
         await this._ws({ type: "homeglow/not_required", chore_id: s.id });
-        this._showToast("Still looking good. Ticked off for this round.");
+        this._showToast("Still looking good. Swapped for another one.");
         return;
       case "toastundo": {
         const id = this._toast?.entryId;
