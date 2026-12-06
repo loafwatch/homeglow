@@ -41,6 +41,7 @@ def empty_data() -> dict[str, Any]:
         "chores": {},
         "history": [],
         "board": [],
+        "cleared": {},
         "imported": [],
         "settings": {"board_size": DEFAULT_BOARD_SIZE, "rooms": list(DEFAULT_ROOMS)},
     }
@@ -141,7 +142,12 @@ def _surfaces(chore: dict[str, Any]) -> bool:
 def fill_board(
     data: dict[str, Any], now: datetime, rng: random.Random | None = None
 ) -> list[str]:
-    """Drop missing chores from the board and top it up to board_size.
+    """Drop missing chores from the board and, if the round hasn't started, top it up.
+
+    The board works in rounds: chores stay on it once done (or marked not required)
+    until every one is cleared, then a refresh deals the next round. That way nobody
+    can dodge a chore by doing the others. Before anyone has cleared anything the
+    board is topped up freely (first set-up, new chores, archived ones).
 
     Returns the ids that were added.
     """
@@ -149,7 +155,14 @@ def fill_board(
     chores = data["chores"]
     size = int(data["settings"].get("board_size", DEFAULT_BOARD_SIZE))
     board = [cid for cid in data["board"] if cid in chores and _surfaces(chores[cid])]
+    cleared = data.setdefault("cleared", {})
+    for cid in list(cleared):
+        if cid not in board:
+            del cleared[cid]
     added: list[str] = []
+    if cleared:
+        data["board"] = board
+        return added
     room_last = _room_last_done(data)
 
     def candidates(allow_snoozed: bool) -> list[dict[str, Any]]:
@@ -207,8 +220,10 @@ def complete(
     data["history"].append(entry)
     chore["last_done"] = now.isoformat()
     chore.pop("skip_until", None)
-    data["board"] = [cid for cid in data["board"] if cid != chore_id]
-    fill_board(data, now, rng)
+    if chore_id in data["board"]:
+        data.setdefault("cleared", {})[chore_id] = {
+            "how": "done", "entry_id": entry["id"], "people": entry["people"], "ts": entry["ts"],
+        }
     return entry
 
 
@@ -227,15 +242,17 @@ def undo(data: dict[str, Any], entry_id: str, now: datetime) -> bool:
         if entry["prev_last_done"]:
             candidates.append(entry["prev_last_done"])
         chore["last_done"] = max(candidates) if candidates else None
+    cleared = data.setdefault("cleared", {})
+    if cleared.get(entry["chore_id"], {}).get("entry_id") == entry_id:
+        del cleared[entry["chore_id"]]
     return True
 
 
 def not_required(
     data: dict[str, Any], chore_id: str, now: datetime, rng: random.Random | None = None
 ) -> None:
-    """"Not required": it doesn't need doing yet, so push it back off the board.
-
-    No points, nothing in the history or stats.
+    """"Not required": it doesn't need doing yet. It counts as cleared for this
+    round and is held back from the next few rounds. No points, nothing in stats.
     """
     chore = data["chores"].get(chore_id)
     if chore is None:
@@ -245,8 +262,33 @@ def not_required(
         float(chore.get("longevity_days", 7)) * 24 * NOT_REQUIRED_SHARE,
     )
     chore["skip_until"] = (now + timedelta(hours=hours)).isoformat()
-    data["board"] = [cid for cid in data["board"] if cid != chore_id]
-    fill_board(data, now, rng)
+    if chore_id in data["board"]:
+        data.setdefault("cleared", {})[chore_id] = {"how": "not_required", "ts": now.isoformat()}
+
+
+def unclear(data: dict[str, Any], chore_id: str, now: datetime) -> None:
+    """Put a "not required" chore back as still to do this round."""
+    info = data.setdefault("cleared", {}).get(chore_id)
+    if info is None:
+        raise KeyError(chore_id)
+    if info["how"] != "not_required":
+        raise ValueError("use undo for chores that were done")
+    del data["cleared"][chore_id]
+    data["chores"][chore_id].pop("skip_until", None)
+
+
+def round_done(data: dict[str, Any]) -> bool:
+    cleared = data.get("cleared", {})
+    return all(cid in cleared for cid in data["board"])
+
+
+def refresh(data: dict[str, Any], now: datetime, rng: random.Random | None = None) -> list[str]:
+    """Deal the next round once every chore on the board is cleared."""
+    if not round_done(data):
+        raise ValueError("finish the chores on the board first")
+    data["board"] = []
+    data["cleared"] = {}
+    return fill_board(data, now, rng)
 
 
 CHORE_FIELDS = (
@@ -365,6 +407,7 @@ def migrate(data: dict[str, Any]) -> dict[str, Any]:
         if "paused" in chore:
             chore["archived"] = bool(chore.pop("paused"))
     data.setdefault("imported", [])
+    data.setdefault("cleared", {})
     return data
 
 
@@ -495,7 +538,11 @@ def all_rooms(data: dict[str, Any]) -> list[str]:
 def board_view(data: dict[str, Any], now: datetime) -> dict[str, Any]:
     chores = data["chores"]
     return {
-        "board": [chore_view(chores[cid], now) for cid in data["board"] if cid in chores],
+        "board": [
+            {**chore_view(chores[cid], now), "cleared": data.get("cleared", {}).get(cid)}
+            for cid in data["board"] if cid in chores
+        ],
+        "round_done": round_done(data),
         "chores": sorted(
             (chore_view(c, now) for c in chores.values()),
             key=lambda c: (c.get("room") or "", c["name"].lower()),

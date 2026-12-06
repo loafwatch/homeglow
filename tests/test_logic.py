@@ -1,3 +1,4 @@
+import pytest
 """Unit tests for the pure picking/points/stats logic (no Home Assistant needed)."""
 
 from datetime import datetime, timedelta, timezone
@@ -29,15 +30,45 @@ def test_board_starts_with_five_and_spreads_rooms():
     assert len(set(rooms)) == 5
 
 
-def test_completing_replaces_one_for_one():
+def test_board_holds_until_round_cleared_then_refreshes():
     data = seeded()
     rng = random.Random(1)
-    done = data["board"][:3]
-    for cid in done:
+    first = list(data["board"])
+    for cid in first[:4]:
         logic.complete(data, cid, ME, NOW, rng)
-    assert len(data["board"]) == 5
-    assert not set(done) & set(data["board"])
-    assert len(data["history"]) == 3
+    # Done chores stay on the board; nothing new is dealt mid-round.
+    assert data["board"] == first
+    assert not logic.round_done(data)
+    with pytest.raises(ValueError):
+        logic.refresh(data, NOW, rng)
+    view = logic.board_view(data, NOW)
+    assert [c["cleared"]["how"] for c in view["board"][:4]] == ["done"] * 4
+    assert view["board"][4]["cleared"] is None and not view["round_done"]
+    # Not required counts as cleared too.
+    logic.not_required(data, first[4], NOW)
+    assert logic.round_done(data) and logic.board_view(data, NOW)["round_done"]
+    logic.refresh(data, NOW, rng)
+    assert len(data["board"]) == 5 and not set(first) & set(data["board"])
+    assert data["cleared"] == {}
+    assert len(data["history"]) == 4
+
+
+def test_undo_and_unclear_put_chore_back_in_round():
+    data = seeded()
+    a, b = data["board"][:2]
+    entry = logic.complete(data, a, ME, NOW)
+    logic.not_required(data, b, NOW)
+    logic.undo(data, entry["id"], NOW)
+    logic.unclear(data, b, NOW)
+    assert data["cleared"] == {}
+    assert not logic.chore_view(data["chores"][b], NOW)["snoozed"]
+
+
+def test_anytime_completion_does_not_touch_round():
+    data = seeded()
+    extra = logic.add_chore(data, {"name": "Dishwasher", "room": "Kitchen", "adhoc": True}, NOW)
+    logic.complete(data, extra["id"], ME, NOW)
+    assert data["cleared"] == {}
 
 
 def test_fresh_chores_rank_below_due_ones():
@@ -65,7 +96,7 @@ def test_not_required_pushes_back_without_stats():
     data = seeded()
     cid = data["board"][0]
     logic.not_required(data, cid, NOW)
-    assert cid not in data["board"] and len(data["board"]) == 5
+    assert cid in data["board"] and data["cleared"][cid]["how"] == "not_required"
     assert logic.chore_view(data["chores"][cid], NOW)["snoozed"]
     assert data["history"] == [] and logic.leaderboard(data, NOW, "all") == []
     # Weekly chore comes back after half a week, not before.

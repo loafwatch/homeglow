@@ -206,7 +206,22 @@ class HomeglowPanel extends HTMLElement {
       </div>`;
   }
 
+  _clearedCard(c) {
+    const done = c.cleared.how === "done";
+    const who = done ? (c.cleared.people || []).map((p) => this._personById(p.id, p.name).name.split(" ")[0]).join(" & ") : "";
+    return `
+      <div role="button" tabindex="0" class="card chore cleared" data-action="opencleared" data-id="${c.id}">
+        <span class="ico tick"><ha-icon icon="${done ? "mdi:check-bold" : "mdi:thumb-up-outline"}"></ha-icon></span>
+        <span class="body">
+          <span class="name">${esc(c.name)}</span>
+          <span class="room">${esc(c.room)}</span>
+        </span>
+        <span class="status">${done ? `Done${who ? ` by ${esc(who)}` : ""}` : "Not required"}</span>
+      </div>`;
+  }
+
   _choreCard(c) {
+    if (c.cleared) return this._clearedCard(c);
     const dots = [1, 2, 3, 4, 5].map((i) => `<i class="${i <= c.effort ? "on" : ""}"></i>`).join("");
     return `
       <div role="button" tabindex="0" class="card chore ${c.status} ${this._arrived.has(c.id) ? "arrive" : ""}" data-action="open" data-id="${c.id}">
@@ -230,8 +245,20 @@ class HomeglowPanel extends HTMLElement {
     if (!board.length && !(this._data.anytime || []).length) {
       return `${this._glowCard()}<div class="empty">No chores yet.<br><button class="btn primary" data-action="add">Add your first chore</button></div>`;
     }
+    const left = board.filter((c) => !c.cleared).length;
+    const cleared = board.length - left;
+    const title = this._data.round_done
+      ? `All done <span class="muted">· ${board.length} of ${board.length} cleared</span>`
+      : `Pick one, any one <span class="muted">· ${cleared ? `${cleared} of ${board.length} done · ` : ""}next lot once all are cleared</span>`;
+    const finish = this._data.round_done ? `
+      <div class="card round-done">
+        <div class="sheet-title">The house thanks you ✨</div>
+        <div class="muted">Every chore on the list is cleared. Ready for the next lot?</div>
+        <button class="btn primary big" data-action="refreshlist"><ha-icon icon="mdi:refresh"></ha-icon> Refresh list</button>
+      </div>` : "";
     return `${this._glowCard()}
-      <div class="section-title">Pick one, any one <span class="muted">· tap when it's done</span></div>
+      <div class="section-title">${title}</div>
+      ${finish}
       <div class="grid">${board.map((c) => this._choreCard(c)).join("")}</div>
       ${this._anytime()}`;
   }
@@ -348,6 +375,7 @@ class HomeglowPanel extends HTMLElement {
     if (!s) { el.innerHTML = ""; el.dataset.key = ""; return; }
     let body = "";
     if (s.kind === "done") body = this._doneSheet(s);
+    else if (s.kind === "cleared") body = this._clearedSheet(s);
     else if (s.kind === "edit") body = this._editSheet(s);
     else if (s.kind === "rooms") body = this._roomsSheet(s);
     const key = `${s.kind}:${s.id || ""}`;
@@ -387,6 +415,21 @@ class HomeglowPanel extends HTMLElement {
         ${c.adhoc ? "" : `<button class="btn" data-action="notreq"><ha-icon icon="mdi:thumb-up-outline"></ha-icon> Not required</button>`}
         <button class="btn" data-action="edit" data-id="${c.id}"><ha-icon icon="mdi:pencil"></ha-icon> Edit</button>
       </div>`;
+  }
+
+  _clearedSheet(s) {
+    const c = this._data.board.find((x) => x.id === s.id);
+    if (!c || !c.cleared) { this._sheet = null; return ""; }
+    const done = c.cleared.how === "done";
+    const who = done ? (c.cleared.people || []).map((p) => this._personById(p.id, p.name).name).join(" & ") : "";
+    return `
+      <div class="sheet-head">
+        <span class="ico tick"><ha-icon icon="${done ? "mdi:check-bold" : "mdi:thumb-up-outline"}"></ha-icon></span>
+        <div><div class="sheet-title">${esc(c.name)}</div><div class="muted">${esc(c.room)} · ${done ? `done by ${esc(who)} ${agoTs(c.cleared.ts)}` : "marked not required"}</div></div>
+      </div>
+      <div class="muted">This one's cleared for this round. ${done ? "Undo it if it was ticked by mistake." : "Put it back if it does need doing after all."}</div>
+      <button class="btn wide" data-action="${done ? "clearedundo" : "unclear"}" data-id="${esc(done ? c.cleared.entry_id : c.id)}">
+        <ha-icon icon="mdi:undo"></ha-icon> ${done ? "Undo" : "Put it back"}</button>`;
   }
 
   _editSheet(s) {
@@ -519,6 +562,24 @@ class HomeglowPanel extends HTMLElement {
         this._sheet = { kind: "done", id: el.dataset.id, who: this._me ? [this._me.id] : [] };
         if (!this._me && this._people.length === 1) this._sheet.who = [this._people[0].id];
         break;
+      case "opencleared":
+        this._sheet = { kind: "cleared", id: el.dataset.id };
+        break;
+      case "clearedundo":
+        this._sheet = null;
+        this._render();
+        await this._ws({ type: "homeglow/undo", entry_id: el.dataset.id });
+        this._showToast("Undone. It's back on the list.");
+        return;
+      case "unclear":
+        this._sheet = null;
+        this._render();
+        await this._ws({ type: "homeglow/unclear", chore_id: el.dataset.id });
+        this._showToast("Back on the list.");
+        return;
+      case "refreshlist":
+        await this._ws({ type: "homeglow/refresh" });
+        return;
       case "who": {
         const id = el.dataset.id;
         s.who = s.who.includes(id) ? s.who.filter((x) => x !== id) : [...s.who, id];
@@ -537,7 +598,7 @@ class HomeglowPanel extends HTMLElement {
         this._sheet = null;
         this._render();
         await this._ws({ type: "homeglow/not_required", chore_id: s.id });
-        this._showToast("Still looking good. We'll check back later.");
+        this._showToast("Still looking good. Ticked off for this round.");
         return;
       case "toastundo": {
         const id = this._toast?.entryId;
@@ -674,6 +735,11 @@ const STYLE = `
   .chore .ico { grid-row:1 / span 2; }
   .chore .body { display:flex; flex-direction:column; gap:3px; min-width:0; }
   .chore .status { grid-column:2; font-size:12px; font-weight:500; }
+  .chore.cleared { opacity:.6; box-shadow:none; min-height:0; }
+  .chore.cleared .name { text-decoration:line-through; text-decoration-color:var(--secondary-text-color); }
+  .chore.cleared .status { color:var(--hg-fresh); }
+  .ico.tick { --c:var(--hg-fresh); }
+  .round-done { display:flex; flex-direction:column; align-items:center; gap:10px; text-align:center; padding:24px 16px; margin-bottom:12px; }
   .name { font-size:17px; font-weight:500; line-height:1.25; }
   .room { font-size:13px; color:var(--secondary-text-color); }
   .meta { display:flex; align-items:center; gap:12px; font-size:13px; color:var(--secondary-text-color); margin-top:2px; }
