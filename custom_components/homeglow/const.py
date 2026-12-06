@@ -1,7 +1,7 @@
 """Constants for Homeglow."""
 
 DOMAIN = "homeglow"
-VERSION = "0.11.1"
+VERSION = "0.11.2"
 STORAGE_KEY = "homeglow.data"
 STORAGE_VERSION = 1
 SIGNAL_UPDATED = "homeglow_updated"

@@ -240,3 +240,15 @@ def test_migrate_paused_to_archived():
     data["chores"]["x"] = {"id": "x", "name": "X", "paused": True}
     logic.migrate(data)
     assert data["chores"]["x"]["archived"] is True and "paused" not in data["chores"]["x"]
+
+
+def test_versions_match():
+    import json
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "custom_components" / "homeglow"
+    manifest = json.loads((root / "manifest.json").read_text())["version"]
+    const = re.search(r'VERSION = "([^"]+)"', (root / "const.py").read_text()).group(1)
+    js = re.search(r'const VERSION = "([^"]+)"', (root / "frontend" / "homeglow-panel.js").read_text()).group(1)
+    assert manifest == const == js
