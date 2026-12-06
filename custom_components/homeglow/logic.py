@@ -140,7 +140,7 @@ def _surfaces(chore: dict[str, Any]) -> bool:
 
 
 def fill_board(
-    data: dict[str, Any], now: datetime, rng: random.Random | None = None
+    data: dict[str, Any], now: datetime, rng: random.Random | None = None, force: bool = False
 ) -> list[str]:
     """Drop missing chores from the board and, if the round hasn't started, top it up.
 
@@ -160,7 +160,7 @@ def fill_board(
         if cid not in board:
             del cleared[cid]
     added: list[str] = []
-    if cleared:
+    if cleared and not force:
         data["board"] = board
         return added
     room_last = _room_last_done(data)
@@ -251,8 +251,9 @@ def undo(data: dict[str, Any], entry_id: str, now: datetime) -> bool:
 def not_required(
     data: dict[str, Any], chore_id: str, now: datetime, rng: random.Random | None = None
 ) -> None:
-    """"Not required": it doesn't need doing yet. It counts as cleared for this
-    round and is held back from the next few rounds. No points, nothing in stats.
+    """"Not required": it doesn't need doing yet, so swap it for another chore
+    straight away (even mid-round) and hold it back for a while. No points,
+    nothing in stats.
     """
     chore = data["chores"].get(chore_id)
     if chore is None:
@@ -263,7 +264,9 @@ def not_required(
     )
     chore["skip_until"] = (now + timedelta(hours=hours)).isoformat()
     if chore_id in data["board"]:
-        data.setdefault("cleared", {})[chore_id] = {"how": "not_required", "ts": now.isoformat()}
+        data["board"] = [cid for cid in data["board"] if cid != chore_id]
+        data.setdefault("cleared", {}).pop(chore_id, None)
+        fill_board(data, now, rng, force=True)
 
 
 def unclear(data: dict[str, Any], chore_id: str, now: datetime) -> None:
