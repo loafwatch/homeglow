@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.11.2";
+const VERSION = "0.12.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -21,6 +21,11 @@ const ICON_HINTS = [
 ];
 const STATUS_TEXT = { new: "Never done", fresh: "Fresh", due: "Due", overdue: "Overdue" };
 const CHEERS = ["Nice one", "Sparkling", "Legend", "Glowing", "Smashed it", "Top work"];
+const PARTY_LINES = [
+  "The whole house is glowing", "Sparkly clean, every last one", "Absolute legends",
+  "The house says thank you", "Shining like a star", "Glow up complete",
+];
+const PARTY_MS = 5200;
 
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -69,6 +74,7 @@ class HomeglowPanel extends HTMLElement {
   }
 
   disconnectedCallback() {
+    this._endParty?.();
     if (this._unsub) { this._unsub.then((u) => u()).catch(() => {}); this._unsub = null; }
     if (this._onReady) { this._hass?.connection?.removeEventListener("ready", this._onReady); this._onReady = null; }
   }
@@ -110,7 +116,11 @@ class HomeglowPanel extends HTMLElement {
   async _refresh() {
     try {
       const before = new Set((this._data?.board || []).map((c) => c.id));
+      const wasDone = this._data ? !!this._data.round_done : null;
       this._data = await this._hass.callWS({ type: "homeglow/board" });
+      // Celebrate the moment the last chore of a round is cleared (on every open
+      // screen), but not when a page simply loads onto an already-finished round.
+      if (wasDone === false && this._data.round_done) this._celebrate();
       this._checkVersion(this._data.version);
       if (before.size) {
         for (const c of this._data.board) if (!before.has(c.id)) this._arrived.add(c.id);
@@ -189,7 +199,8 @@ class HomeglowPanel extends HTMLElement {
       </nav>
       <main id="main"></main>
       <div id="sheet"></div>
-      <div id="toast"></div>`;
+      <div id="toast"></div>
+      <div id="party"></div>`;
     const menu = document.createElement("ha-menu-button");
     menu.hass = this._hass;
     menu.narrow = this._narrow;
@@ -511,8 +522,128 @@ class HomeglowPanel extends HTMLElement {
         <button class="person ${s.hidden.includes(p.id) ? "" : "on"}" data-action="hideperson" data-id="${esc(p.id)}">
           ${this._avatar(p, 56)}<span>${esc(p.name)}</span><span class="muted">${s.hidden.includes(p.id) ? "Hidden" : "Taking part"}</span>
         </button>`).join("")}</div>
+      <label class="label">Celebration <span class="muted">Plays when every chore in a round is cleared</span></label>
+      <button class="btn" data-action="partydemo"><ha-icon icon="mdi:party-popper"></ha-icon> Show me the celebration</button>
       <button class="btn primary big wide" data-action="saverooms">Save</button>
       <div class="row-btns"><button class="btn" data-action="close">Cancel</button></div>`;
+  }
+
+  // ------------------------------------------------------------ celebration
+
+  _celebrate(demo = false) {
+    const el = this.shadowRoot.getElementById("party");
+    if (!el) return;
+    this._endParty();
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const line = PARTY_LINES[Math.floor(Math.random() * PARTY_LINES.length)];
+    el.innerHTML = `
+      <div class="party ${calm ? "calm" : ""}" data-action="partyclose" role="status" aria-live="polite">
+        <div class="party-bloom"></div>
+        ${calm ? "" : '<canvas class="party-sparks"></canvas>'}
+        <div class="party-card">
+          <div class="party-sun"><ha-icon icon="mdi:white-balance-sunny"></ha-icon></div>
+          <div class="party-big">100%</div>
+          <div class="party-line">${esc(line)}</div>
+          <div class="party-sub">${demo ? "This is what you'll see when every chore is cleared" : "Every chore on the list is cleared"}</div>
+          <div class="party-tap">Tap anywhere to carry on</div>
+        </div>
+      </div>`;
+    const canvas = el.querySelector("canvas");
+    if (canvas) this._sparkle(canvas);
+    this._partyTimer = setTimeout(() => this._endParty(), calm ? 4000 : PARTY_MS);
+  }
+
+  _endParty() {
+    clearTimeout(this._partyTimer);
+    if (this._partyRaf) cancelAnimationFrame(this._partyRaf);
+    this._partyRaf = null;
+    const el = this.shadowRoot.getElementById("party");
+    const party = el?.querySelector(".party");
+    if (!party || party.classList.contains("leaving")) return;
+    party.classList.add("leaving");
+    setTimeout(() => { if (el.contains(party)) el.innerHTML = ""; }, 450);
+  }
+
+  /** Twinkling star bursts drawn on a canvas, coloured from the theme. */
+  _sparkle(canvas) {
+    const css = getComputedStyle(this);
+    const pick = (v, d) => css.getPropertyValue(v).trim() || d;
+    const colours = [pick("--hg-glow", "#ffb648"), pick("--hg-glow2", "#ff7a59"), pick("--primary-color", "#03a9f4"), "#fff8e1", "#ffffff"];
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const ctx = canvas.getContext("2d");
+    let w = 0, h = 0;
+    const size = () => {
+      w = canvas.clientWidth; h = canvas.clientHeight;
+      canvas.width = w * dpr; canvas.height = h * dpr;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
+    size();
+    const big = Math.min(w, h);
+    const parts = [];
+    const burst = (x, y, n, speed) => {
+      for (let i = 0; i < n; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const v = speed * (0.35 + Math.random() * 0.65);
+        parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - speed * 0.15, r: 3 + Math.random() * 6,
+          c: colours[Math.floor(Math.random() * colours.length)], life: 0, max: 1.4 + Math.random() * 1.4,
+          spin: Math.random() * Math.PI, tw: 6 + Math.random() * 10, drag: 0.985, g: 0.04 });
+      }
+    };
+    const drift = () => parts.push({ x: Math.random() * w, y: h + 10, vx: (Math.random() - 0.5) * 0.4, vy: -(0.6 + Math.random() * 1.4),
+      r: 2 + Math.random() * 4, c: colours[Math.floor(Math.random() * colours.length)], life: 0, max: 2.5 + Math.random() * 2,
+      spin: Math.random() * Math.PI, tw: 4 + Math.random() * 6, drag: 1, g: 0 });
+    const speed = Math.max(5, big / 70);
+    burst(w / 2, h / 2, 110, speed);
+    const later = [[650, 0.25, 0.32], [1100, 0.75, 0.3], [1600, 0.5, 0.22], [2200, 0.2, 0.62], [2600, 0.8, 0.6]];
+    // Pre-render one glowing star per colour, then just stamp them: cheap
+    // enough for a wall tablet (shadowBlur per frame is not).
+    const sprites = Object.fromEntries(colours.map((c) => {
+      const S = 64, sp = document.createElement("canvas");
+      sp.width = sp.height = S;
+      const g = sp.getContext("2d");
+      const halo = g.createRadialGradient(S / 2, S / 2, 0, S / 2, S / 2, S / 2);
+      halo.addColorStop(0, c); halo.addColorStop(0.25, c); halo.addColorStop(1, "transparent");
+      g.globalAlpha = 0.35; g.fillStyle = halo; g.fillRect(0, 0, S, S);
+      g.globalAlpha = 1; g.fillStyle = c; g.translate(S / 2, S / 2); g.beginPath();
+      for (let i = 0; i < 8; i++) {
+        const rr = i % 2 ? S * 0.06 : S * 0.42, a = (i * Math.PI) / 4;
+        g[i ? "lineTo" : "moveTo"](Math.cos(a) * rr, Math.sin(a) * rr);
+      }
+      g.closePath(); g.fill();
+      g.fillStyle = "#fff"; g.beginPath(); g.arc(0, 0, S * 0.07, 0, Math.PI * 2); g.fill();
+      return [c, sp];
+    }));
+    const star = (p, alpha) => {
+      const s = p.r * 3.2 * (0.6 + 0.4 * Math.sin(p.life * p.tw));
+      ctx.globalAlpha = alpha;
+      ctx.setTransform(dpr, 0, 0, dpr, p.x * dpr, p.y * dpr);
+      ctx.rotate(p.spin + p.life);
+      ctx.drawImage(sprites[p.c], -s / 2, -s / 2, s, s);
+    };
+    const start = performance.now();
+    let last = start;
+    const frame = (now) => {
+      const t = now - start;
+      const dt = Math.min(0.05, (now - last) / 1000);
+      last = now;
+      if (canvas.clientWidth !== w || canvas.clientHeight !== h) size();
+      while (later.length && t >= later[0][0]) { const [, fx, fy] = later.shift(); burst(w * fx, h * fy, 45, speed * 0.7); }
+      if (t < PARTY_MS - 1200 && Math.random() < 0.5) drift();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.globalCompositeOperation = "lighter";
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const p = parts[i];
+        p.life += dt;
+        if (p.life >= p.max) { parts.splice(i, 1); continue; }
+        p.vx *= p.drag; p.vy = p.vy * p.drag + p.g;
+        p.x += p.vx; p.y += p.vy;
+        const k = p.life / p.max;
+        star(p, k < 0.1 ? k * 10 : 1 - Math.pow(k, 2));
+      }
+      if (t < PARTY_MS || parts.length) this._partyRaf = requestAnimationFrame(frame);
+    };
+    this._partyRaf = requestAnimationFrame(frame);
   }
 
   // ------------------------------------------------------------ toast
@@ -692,6 +823,11 @@ class HomeglowPanel extends HTMLElement {
         break;
       }
       case "size": s.size = Number(el.dataset.value); break;
+      case "partydemo":
+        // Just a show: nothing is recorded. Settings stay open underneath.
+        this._celebrate(true);
+        return;
+      case "partyclose": this._endParty(); return;
       case "saverooms": {
         const rooms = s.roomsText.split("\n").map((r) => r.trim()).filter(Boolean);
         await this._ws({ type: "homeglow/settings", board_size: s.size, rooms, hidden_people: s.hidden });
@@ -864,6 +1000,45 @@ const STYLE = `
     display:flex; align-items:center; gap:16px; padding:12px 12px 12px 20px; border-radius:28px; background:#323232; color:#fff;
     box-shadow:0 4px 16px rgba(0,0,0,.3); animation:fade .2s; max-width:calc(100% - 32px); font-size:15px; }
   .toast button { background:none; border:0; color:var(--hg-glow); font-weight:600; min-height:40px; padding:0 12px; }
+
+  /* 100% celebration: a warm bloom, twinkling stars and a glowing card. */
+  .party { position:fixed; inset:0; z-index:30; display:flex; align-items:center; justify-content:center; cursor:pointer;
+    background:radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--hg-glow) 28%, var(--primary-background-color)), color-mix(in srgb, var(--primary-background-color) 88%, transparent) 75%);
+    animation:fade .35s ease; transition:opacity .45s ease; }
+  .party.leaving { opacity:0; }
+  .party-sparks { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+  .party-bloom { position:absolute; left:50%; top:50%; width:min(140vw, 1400px); aspect-ratio:1; border-radius:50%; pointer-events:none;
+    transform:translate(-50%,-50%) scale(.2);
+    background:radial-gradient(circle, color-mix(in srgb, var(--hg-glow) 70%, transparent) 0%, color-mix(in srgb, var(--hg-glow2) 30%, transparent) 30%, transparent 62%);
+    animation:bloom 1.6s cubic-bezier(.2,.8,.2,1) forwards, breathe 2.4s ease-in-out 1.6s infinite alternate; }
+  @keyframes bloom { 0% { opacity:0; transform:translate(-50%,-50%) scale(.2); } 40% { opacity:1; } 100% { opacity:.85; transform:translate(-50%,-50%) scale(1); } }
+  @keyframes breathe { to { opacity:.55; transform:translate(-50%,-50%) scale(1.08); } }
+  .party-card { position:relative; display:flex; flex-direction:column; align-items:center; gap:6px; text-align:center;
+    padding:28px 36px; max-width:calc(100% - 32px); border-radius:28px;
+    background:var(--card-background-color, #fff);
+    border:1px solid color-mix(in srgb, var(--hg-glow) 60%, transparent);
+    box-shadow:0 0 0 6px color-mix(in srgb, var(--hg-glow) 18%, transparent), 0 0 60px 10px color-mix(in srgb, var(--hg-glow) 45%, transparent);
+    animation:pop .7s cubic-bezier(.2,1.4,.4,1) both .1s; }
+  @keyframes pop { from { opacity:0; transform:scale(.6); } }
+  .party-sun { width:84px; height:84px; border-radius:50%; display:flex; align-items:center; justify-content:center;
+    color:#fff; background:radial-gradient(circle at 35% 30%, #fff3d6, var(--hg-glow) 45%, var(--hg-glow2));
+    box-shadow:0 0 24px 6px color-mix(in srgb, var(--hg-glow) 70%, transparent); animation:spin 9s linear infinite; }
+  .party-sun ha-icon { --mdc-icon-size:52px; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+  .party-big { font-size:clamp(56px, 14vw, 96px); font-weight:800; line-height:1; letter-spacing:-.02em; margin-top:8px;
+    background:linear-gradient(90deg, var(--hg-glow2), var(--hg-glow), #fff6d8, var(--hg-glow), var(--hg-glow2)); background-size:200% 100%;
+    -webkit-background-clip:text; background-clip:text; color:transparent;
+    filter:drop-shadow(0 0 14px color-mix(in srgb, var(--hg-glow) 70%, transparent)); animation:shimmer 2.2s linear infinite; }
+  @keyframes shimmer { to { background-position:-200% 0; } }
+  .party-line { font-size:clamp(20px, 5vw, 26px); font-weight:600; }
+  .party-sub { font-size:15px; color:var(--secondary-text-color); }
+  .party-tap { font-size:12px; color:var(--secondary-text-color); margin-top:10px; opacity:.8; }
+  .party.calm .party-bloom { animation:none; opacity:.8; transform:translate(-50%,-50%) scale(1); }
+  .party.calm .party-card, .party.calm .party-sun, .party.calm .party-big { animation:none; }
+  @media (prefers-reduced-motion: reduce) {
+    .party, .party * { animation-duration:.01ms !important; animation-iteration-count:1 !important; }
+    .party-bloom { opacity:.8; transform:translate(-50%,-50%) scale(1); }
+  }
 
   @media (max-width:600px) {
     main { padding:12px; } .grid { grid-template-columns:1fr; gap:10px; } .chore { min-height:96px; }
