@@ -227,6 +227,35 @@ def complete(
     return entry
 
 
+def complete_many(
+    data: dict[str, Any],
+    chore_ids: list[str],
+    people: list[dict[str, str]],
+    now: datetime,
+    rng: random.Random | None = None,
+) -> list[dict[str, Any]]:
+    """Record several chores as done at once (e.g. a whole room cleaned in one go).
+
+    Each chore gets its own history entry, so stats, points and longevity work
+    exactly as if they'd been ticked one by one. Chores on the board are
+    cleared for this round. Nothing is saved unless every chore exists.
+    """
+    ids = list(dict.fromkeys(chore_ids))
+    if not ids:
+        raise ValueError("pick at least one chore")
+    if not people:
+        raise ValueError("at least one person is needed")
+    missing = [cid for cid in ids if cid not in data["chores"]]
+    if missing:
+        raise KeyError(missing[0])
+    return [complete(data, cid, people, now, rng) for cid in ids]
+
+
+def undo_many(data: dict[str, Any], entry_ids: list[str], now: datetime) -> int:
+    """Undo several history entries (the Undo after a bulk "Mark done")."""
+    return sum(1 for eid in dict.fromkeys(entry_ids) if undo(data, eid, now))
+
+
 def undo(data: dict[str, Any], entry_id: str, now: datetime) -> bool:
     """Remove a history entry, restoring the chore's previous last_done."""
     for idx, entry in enumerate(data["history"]):

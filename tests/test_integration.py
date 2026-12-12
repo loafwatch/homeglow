@@ -84,6 +84,21 @@ async def test_setup_and_websocket_flow(hass, hass_ws_client):
     msg = await ws.receive_json()
     assert not msg["success"] and msg["error"]["code"] == "not_found"
 
+    # Bulk "Mark done" from the Chores tab, then one Undo for the lot.
+    picked = [c["id"] for c in now_board["chores"] if not c["adhoc"]][:3]
+    await ws.send_json({"id": 100, "type": "homeglow/complete_many", "chore_ids": picked,
+                        "people": [{"id": "person.test", "name": "Test"}]})
+    msg = await ws.receive_json()
+    while msg.get("type") == "event":
+        msg = await ws.receive_json()
+    assert msg["success"] and [e["chore_id"] for e in msg["result"]] == picked
+    await ws.send_json({"id": 101, "type": "homeglow/undo_many",
+                        "entry_ids": [e["id"] for e in msg["result"]]})
+    msg = await ws.receive_json()
+    while msg.get("type") == "event":
+        msg = await ws.receive_json()
+    assert msg["success"] and msg["result"] == 3
+
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert "homeglow" not in hass.data["frontend_panels"]
 
