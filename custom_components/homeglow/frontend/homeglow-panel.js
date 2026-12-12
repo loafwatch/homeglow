@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -953,6 +953,12 @@ const STYLE = `
   :host([embedded]) main { padding:8px 28px 124px; }
   :host([embedded]) .section-title { font-size:12px; font-weight:700; letter-spacing:.08em; text-transform:uppercase; color:var(--primary-color); }
   :host([embedded]) .section-title .muted { text-transform:none; letter-spacing:0; font-weight:400; }
+  /* On a dashboard (homeglow-card): the dashboard scrolls, not us, so the tabs scroll with the page,
+     and there's room at the bottom for a fixed bottom bar such as a navbar card. */
+  :host([card]) { min-height:0; background:none; }
+  :host([card]) .tabs { position:static; background:none; }
+  :host([card]) main { padding:4px 16px calc(112px + env(safe-area-inset-bottom)); }
+  :host([card]) .toast { bottom:calc(96px + env(safe-area-inset-bottom)); }
   :host { display:block; min-height:100vh; background:var(--primary-background-color); color:var(--primary-text-color);
     font-family:var(--paper-font-body1_-_font-family, var(--ha-font-family-body, Roboto, sans-serif));
     --hg-glow: #ffb648; --hg-glow2: #ff7a59; --hg-fresh: var(--success-color, #43a047);
@@ -1160,6 +1166,8 @@ const STYLE = `
   @media (max-width:600px) {
     main { padding:12px; } .grid { grid-template-columns:1fr; gap:10px; } .chore { min-height:96px; }
     .totals { gap:8px; } .stat b { font-size:20px; } .two { grid-template-columns:1fr; }
+    :host([card]) main { padding:4px 12px calc(112px + env(safe-area-inset-bottom)); }
+    :host([card]) .tabs { padding:8px 4px; gap:6px; } :host([card]) .tabs button { padding:8px 14px; }
   }
   @media (min-width:1000px) { .name { font-size:18px; } }
 `;
