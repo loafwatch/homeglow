@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.12.0";
+const VERSION = "0.12.1";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
