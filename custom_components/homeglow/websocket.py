@@ -92,6 +92,30 @@ async def ws_complete(hass, connection, msg) -> None:
 
 
 @websocket_api.websocket_command(
+    {
+        vol.Required("type"): "homeglow/complete_many",
+        vol.Required("chore_ids"): vol.All([str], vol.Length(min=1, max=500)),
+        vol.Required("people"): [{vol.Required("id"): str, vol.Optional("name"): str}],
+    }
+)
+@websocket_api.async_response
+async def ws_complete_many(hass, connection, msg) -> None:
+    await _run(
+        connection,
+        msg,
+        _store(hass).mutate(logic.complete_many, msg["chore_ids"], msg["people"], dt_util.utcnow()),
+    )
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "homeglow/undo_many", vol.Required("entry_ids"): [str]}
+)
+@websocket_api.async_response
+async def ws_undo_many(hass, connection, msg) -> None:
+    await _run(connection, msg, _store(hass).mutate(logic.undo_many, msg["entry_ids"], dt_util.utcnow()))
+
+
+@websocket_api.websocket_command(
     {vol.Required("type"): "homeglow/undo", vol.Required("entry_id"): str}
 )
 @websocket_api.async_response
@@ -186,7 +210,7 @@ async def ws_unclear(hass, connection, msg) -> None:
 
 
 COMMANDS = (
-    ws_board, ws_stats, ws_subscribe, ws_complete, ws_undo, ws_not_required,
+    ws_board, ws_stats, ws_subscribe, ws_complete, ws_complete_many, ws_undo, ws_undo_many, ws_not_required,
     ws_add, ws_update, ws_delete, ws_settings, ws_refresh, ws_unclear,
 )
 
