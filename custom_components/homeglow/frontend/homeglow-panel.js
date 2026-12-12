@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.12.0";
+const VERSION = "0.13.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -58,6 +58,7 @@ class HomeglowPanel extends HTMLElement {
     this._toast = null;
     this._arrived = new Set();
     this._confirm = null;
+    this._select = null; // Set of chore ids while picking several on the Chores tab
   }
 
   set hass(hass) {
@@ -358,8 +359,12 @@ class HomeglowPanel extends HTMLElement {
   // ------------------------------------------------------------ chores list
 
   _choreRow(c) {
+    const picking = this._select && !c.archived;
+    const on = picking && this._select.has(c.id);
     return `
-      <button class="row ${c.archived ? "archived" : ""}" data-action="edit" data-id="${c.id}">
+      <button class="row ${c.archived ? "archived" : ""} ${on ? "picked" : ""}" data-action="${picking ? "pick" : "edit"}" data-id="${c.id}"
+        ${picking ? `role="checkbox" aria-checked="${on}"` : ""}>
+        ${picking ? `<span class="check ${on ? "on" : ""}"><ha-icon icon="mdi:check-bold"></ha-icon></span>` : ""}
         <span class="ico small ${c.adhoc ? "anytime" : c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
         <span class="body"><span class="name">${esc(c.name)}${c.review ? ' <span class="badge">Check me</span>' : ""}</span>
           <span class="muted">${c.adhoc ? "Anytime" : repeatLabel(c.longevity_days)} · ${mins(c.minutes)} · ${EFFORT[c.effort - 1]} · ${c.archived ? "Archived" : ago(c.days_since)}</span></span>
@@ -375,11 +380,32 @@ class HomeglowPanel extends HTMLElement {
     const archived = all.filter((c) => c.archived);
     const byRoom = {};
     for (const c of active) (byRoom[c.room] ||= []).push(c);
+    const sel = this._select;
     const groups = this._data.rooms
       .filter((r) => byRoom[r])
-      .map((r) => `
-        <div class="section-title">${esc(r)} <span class="muted">· ${byRoom[r].length}</span></div>
-        <div class="card list">${byRoom[r].map((c) => this._choreRow(c)).join("")}</div>`).join("");
+      .map((r) => {
+        const all = sel && byRoom[r].every((c) => sel.has(c.id));
+        const roomBtn = sel ? `<button class="chip small ${all ? "on" : ""}" data-action="pickroom" data-room="${esc(r)}">${all ? "Clear" : "Select all"}</button>` : "";
+        return `
+        <div class="section-title ${sel ? "with-btn" : ""}"><span>${esc(r)} <span class="muted">· ${byRoom[r].length}</span></span>${roomBtn}</div>
+        <div class="card list">${byRoom[r].map((c) => this._choreRow(c)).join("")}</div>`;
+      }).join("");
+    if (sel) {
+      const picked = this._picked();
+      const pts = picked.reduce((n, c) => n + this._ptsFor(c), 0);
+      return `
+      <div class="card banner select-intro">
+        <ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon>
+        <span class="body"><b>Pick everything you've done</b>
+          <span class="muted">Tap chores, or "Select all" for a whole room, then mark them done together.</span></span>
+      </div>
+      ${groups || '<div class="empty">No chores yet.</div>'}
+      <div class="select-bar">
+        <button class="btn" data-action="selectcancel">Cancel</button>
+        <span class="select-count">${picked.length ? `<b>${picked.length} selected</b><span class="muted">+${pts} pts</span>` : '<span class="muted">Nothing selected</span>'}</span>
+        <button class="btn primary" data-action="bulkopen" ${picked.length ? "" : "disabled"}><ha-icon icon="mdi:check-bold"></ha-icon> Mark done</button>
+      </div>`;
+    }
     const banner = toCheck.length ? `
       <div class="card banner">
         <ha-icon icon="mdi:lightbulb-on-outline"></ha-icon>
@@ -395,11 +421,26 @@ class HomeglowPanel extends HTMLElement {
     return `
       <div class="actions">
         <button class="btn primary big" data-action="add"><ha-icon icon="mdi:plus"></ha-icon> Add chore</button>
+        <button class="btn" data-action="selectmode"><ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon> Select &amp; mark done</button>
         <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Settings</button>
       </div>
       ${banner}
       ${groups || '<div class="empty">No chores yet. Add one above.</div>'}
       ${archivedHtml}`;
+  }
+
+  _ptsFor(c) {
+    return c.status === "overdue" ? c.points + Math.round(c.points * 0.5) : c.points;
+  }
+
+  _picked() {
+    // Keep the order of the list (room, then name) so the summary reads naturally.
+    return this._select ? this._data.chores.filter((c) => this._select.has(c.id) && !c.archived) : [];
+  }
+
+  _defaultWho() {
+    if (this._me) return [this._me.id];
+    return this._people.length === 1 ? [this._people[0].id] : [];
   }
 
   // ------------------------------------------------------------ sheets
@@ -411,6 +452,7 @@ class HomeglowPanel extends HTMLElement {
     let body = "";
     if (s.kind === "done") body = this._doneSheet(s);
     else if (s.kind === "cleared") body = this._clearedSheet(s);
+    else if (s.kind === "bulkdone") body = this._bulkSheet(s);
     else if (s.kind === "edit") body = this._editSheet(s);
     else if (s.kind === "rooms") body = this._roomsSheet(s);
     const key = `${s.kind}:${s.id || ""}`;
@@ -450,6 +492,34 @@ class HomeglowPanel extends HTMLElement {
         ${c.adhoc ? "" : `<button class="btn" data-action="notreq"><ha-icon icon="mdi:thumb-up-outline"></ha-icon> Not required</button>`}
         <button class="btn" data-action="edit" data-id="${c.id}"><ha-icon icon="mdi:pencil"></ha-icon> Edit</button>
       </div>`;
+  }
+
+  _bulkSheet(s) {
+    const picked = this._picked();
+    if (!picked.length) { this._sheet = null; return ""; }
+    const people = this._people.map((p) => `
+      <button class="person ${s.who.includes(p.id) ? "on" : ""}" data-action="who" data-id="${esc(p.id)}">
+        ${this._avatar(p, 64)}<span>${esc(p.name)}</span>
+      </button>`).join("");
+    const pts = picked.reduce((n, c) => n + this._ptsFor(c), 0);
+    const time = picked.reduce((n, c) => n + (c.minutes || 0), 0);
+    const rooms = [...new Set(picked.map((c) => c.room))];
+    const share = s.who.length > 1 ? ` (${Math.round((pts / s.who.length) * 10) / 10} each)` : "";
+    const onBoard = picked.filter((c) => this._data.board.some((b) => b.id === c.id && !b.cleared)).length;
+    return `
+      <div class="sheet-head">
+        <span class="ico tick"><ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon></span>
+        <div><div class="sheet-title">${picked.length} chore${picked.length === 1 ? "" : "s"} done</div>
+          <div class="muted">${rooms.length === 1 ? esc(rooms[0]) : `${rooms.length} rooms`} · about ${mins(time)}</div></div>
+      </div>
+      <details class="bulk-list" ${s.showList ? "open" : ""}><summary class="muted" data-action="togglebulklist">Show the list</summary>
+        <ul>${picked.map((c) => `<li>${esc(c.name)} <span class="muted">· ${esc(c.room)}</span></li>`).join("")}</ul>
+      </details>
+      <div class="label">Who did them? <span class="muted">Tap more than one to share the points</span></div>
+      <div class="people">${people}</div>
+      <button class="btn primary big wide" data-action="bulkcomplete" ${s.who.length ? "" : "disabled"}>
+        <ha-icon icon="mdi:check-bold"></ha-icon> Mark all done · +${pts} pts${share}</button>
+      ${onBoard ? `<div class="muted center">${onBoard === 1 ? "1 of these is" : `${onBoard} of these are`} on today's list, so ${onBoard === 1 ? "it'll be" : "they'll be"} ticked off there too.</div>` : ""}`;
   }
 
   _clearedSheet(s) {
@@ -649,6 +719,7 @@ class HomeglowPanel extends HTMLElement {
   // ------------------------------------------------------------ toast
 
   _showToast(text, entryId = null) {
+    // entryId may be one history id or a list of them (a bulk "Mark done").
     clearTimeout(this._toastTimer);
     this._toast = { text, entryId };
     this._renderToast();
@@ -702,6 +773,7 @@ class HomeglowPanel extends HTMLElement {
     if (tabBtn) {
       this._tab = tabBtn.dataset.tab;
       this._confirm = null;
+      this._select = null;
       this._render();
       if (this._tab === "stats") this._refresh();
       return;
@@ -714,9 +786,37 @@ class HomeglowPanel extends HTMLElement {
 
     switch (a) {
       case "open":
-        this._sheet = { kind: "done", id: el.dataset.id, who: this._me ? [this._me.id] : [] };
-        if (!this._me && this._people.length === 1) this._sheet.who = [this._people[0].id];
+        this._sheet = { kind: "done", id: el.dataset.id, who: this._defaultWho() };
         break;
+      case "selectmode": this._select = new Set(); this._reviewOnly = false; break;
+      case "selectcancel": this._select = null; break;
+      case "pick": {
+        const id = el.dataset.id;
+        if (this._select.has(id)) this._select.delete(id); else this._select.add(id);
+        break;
+      }
+      case "pickroom": {
+        const ids = this._data.chores.filter((c) => c.room === el.dataset.room && !c.archived).map((c) => c.id);
+        const all = ids.every((id) => this._select.has(id));
+        for (const id of ids) { if (all) this._select.delete(id); else this._select.add(id); }
+        break;
+      }
+      case "bulkopen":
+        if (this._picked().length) this._sheet = { kind: "bulkdone", who: this._defaultWho() };
+        break;
+      case "bulkcomplete": {
+        const ids = this._picked().map((c) => c.id);
+        const people = s.who.map((id) => { const p = this._personById(id); return { id: p.id, name: p.name }; });
+        this._sheet = null;
+        this._render();
+        const entries = await this._ws({ type: "homeglow/complete_many", chore_ids: ids, people });
+        this._select = null;
+        this._render();
+        const pts = entries.reduce((n, e) => n + e.points, 0);
+        const cheer = CHEERS[Math.floor(Math.random() * CHEERS.length)];
+        this._showToast(`${cheer}, ${people.map((p) => p.name.split(" ")[0]).join(" & ")}! ${entries.length} chore${entries.length === 1 ? "" : "s"} · +${pts} pts ✨`, entries.map((e) => e.id));
+        return;
+      }
       case "opencleared":
         this._sheet = { kind: "cleared", id: el.dataset.id };
         break;
@@ -759,7 +859,8 @@ class HomeglowPanel extends HTMLElement {
         const id = this._toast?.entryId;
         this._toast = null;
         this._renderToast();
-        if (id) { await this._ws({ type: "homeglow/undo", entry_id: id }); this._showToast("Undone."); }
+        if (Array.isArray(id)) { await this._ws({ type: "homeglow/undo_many", entry_ids: id }); this._showToast("Undone."); }
+        else if (id) { await this._ws({ type: "homeglow/undo", entry_id: id }); this._showToast("Undone."); }
         return;
       }
       case "undo":
@@ -784,6 +885,7 @@ class HomeglowPanel extends HTMLElement {
         break;
       }
       case "reviewonly": this._reviewOnly = !this._reviewOnly; break;
+      case "togglebulklist": e.preventDefault(); s.showList = !s.showList; break;
       case "togglearchived": e.preventDefault(); this._showArchived = !this._showArchived; break;
       case "type": s.form.adhoc = el.dataset.value === "1"; break;
       case "set": s.form[el.dataset.field] = Number(el.dataset.value); break;
@@ -946,6 +1048,21 @@ const STYLE = `
   .row + .row { border-top:1px solid var(--divider-color); }
   .row .body { flex:1; display:flex; flex-direction:column; gap:2px; } .row .name { font-size:15px; }
   .row.archived { opacity:.55; }
+  .row.picked { background:color-mix(in srgb, var(--primary-color) 10%, transparent); }
+  .check { width:28px; height:28px; border-radius:50%; border:2px solid var(--divider-color); flex-shrink:0;
+    display:flex; align-items:center; justify-content:center; color:transparent; transition:all .12s; }
+  .check ha-icon { --mdc-icon-size:18px; }
+  .check.on { background:var(--hg-primary-bg, var(--primary-color)); border-color:transparent; color:var(--text-primary-color, #fff); }
+  .section-title.with-btn { display:flex; align-items:center; justify-content:space-between; gap:8px; }
+  .chip.small { min-height:36px; padding:0 12px; font-size:13px; font-weight:500; }
+  .select-intro { margin-top:0; border-color:var(--primary-color); } .select-intro > ha-icon { color:var(--primary-color); }
+  .select-bar { position:sticky; bottom:calc(12px + env(safe-area-inset-bottom)); z-index:4; margin-top:16px;
+    display:flex; align-items:center; gap:10px; padding:10px; border-radius:30px;
+    background:var(--card-background-color, #fff); border:1px solid var(--divider-color); box-shadow:0 4px 16px rgba(0,0,0,.22); }
+  .select-count { flex:1; display:flex; flex-direction:column; align-items:center; font-size:14px; line-height:1.3; white-space:nowrap; }
+  .select-bar .btn.primary:disabled { opacity:.4; cursor:default; }
+  .bulk-list { margin:6px 0 0; } .bulk-list summary { cursor:pointer; min-height:32px; display:flex; align-items:center; }
+  .bulk-list ul { margin:6px 0 0; padding-left:20px; max-height:180px; overflow:auto; font-size:14px; line-height:1.7; }
   .badge { display:inline-block; font-size:11px; font-weight:600; padding:2px 8px; border-radius:10px; margin-left:6px; vertical-align:middle;
     background:color-mix(in srgb, var(--hg-glow) 25%, transparent); color:var(--primary-text-color); }
   .banner { display:flex; align-items:center; gap:12px; margin-top:14px; border-color:var(--hg-glow); }
