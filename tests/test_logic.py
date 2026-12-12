@@ -65,6 +65,46 @@ def test_undo_puts_chore_back_in_round():
     assert data["cleared"] == {} and a in data["board"]
 
 
+def test_complete_many_records_each_and_clears_board_chores():
+    data = seeded()
+    on_board = data["board"][0]
+    room = data["chores"][on_board]["room"]
+    off_board = [cid for cid, c in data["chores"].items() if cid not in data["board"] and not c["adhoc"]][:2]
+    ids = [on_board, *off_board, on_board]  # duplicates are ignored
+    entries = logic.complete_many(data, ids, ME, NOW)
+    assert [e["chore_id"] for e in entries] == [on_board, *off_board]
+    assert len(data["history"]) == 3
+    assert all(data["chores"][cid]["last_done"] == NOW.isoformat() for cid in ids)
+    # Only the board chore is cleared for the round; nothing new is dealt.
+    assert set(data["cleared"]) == {on_board}
+    assert data["cleared"][on_board]["entry_id"] == entries[0]["id"]
+    assert logic.leaderboard(data, NOW, "week")[0]["chores"] == 3
+    assert logic.stats(data, NOW)["totals"]["chores"] == 3
+    assert data["chores"][on_board]["room"] == room
+    # One Undo takes the lot back.
+    assert logic.undo_many(data, [e["id"] for e in entries], NOW) == 3
+    assert data["history"] == [] and data["cleared"] == {}
+    assert all(data["chores"][cid]["last_done"] is None for cid in ids)
+
+
+def test_complete_many_can_finish_a_round():
+    data = seeded()
+    logic.complete_many(data, list(data["board"]), ME, NOW)
+    assert logic.round_done(data)
+
+
+def test_complete_many_is_all_or_nothing():
+    data = seeded()
+    good = data["board"][0]
+    with pytest.raises(KeyError):
+        logic.complete_many(data, [good, "nope"], ME, NOW)
+    assert data["history"] == [] and data["cleared"] == {}
+    with pytest.raises(ValueError):
+        logic.complete_many(data, [], ME, NOW)
+    with pytest.raises(ValueError):
+        logic.complete_many(data, [good], [], NOW)
+
+
 def test_anytime_completion_does_not_touch_round():
     data = seeded()
     extra = logic.add_chore(data, {"name": "Dishwasher", "room": "Kitchen", "adhoc": True}, NOW)
