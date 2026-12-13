@@ -560,6 +560,168 @@ def stats(data: dict[str, Any], now: datetime, period: str = "week") -> dict[str
     }
 
 
+REPEAT_STEPS = (7, 14, 30, 90, 180, 365)  # the repeat choices the app offers
+PACE_DAYS = 14  # how far back "your pace" looks
+
+
+def _next_step(days: float) -> int | None:
+    return next((s for s in REPEAT_STEPS if s > days + 0.01), None)
+
+
+def daily_target(data: dict[str, Any]) -> int:
+    settings = data["settings"]
+    return int(settings.get("daily_target") or settings.get("board_size") or DEFAULT_BOARD_SIZE)
+
+
+def insights(data: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Workload maths: what the chore list asks for each day versus what gets done.
+
+    A chore that repeats every L days and takes M minutes needs 1/L chores and
+    M/L minutes a day to keep on top of. Anytime and archived chores are left out
+    of the "needs" side because they never go on the board.
+    """
+    chores = data["chores"]
+    board = [c for c in chores.values() if _surfaces(c)]
+    anytime = [c for c in chores.values() if c.get("adhoc") and not c.get("archived")]
+
+    def life(c: dict[str, Any]) -> float:
+        return max(0.25, float(c.get("longevity_days", 7)))
+
+    def load(c: dict[str, Any]) -> tuple[float, float]:
+        return 1 / life(c), int(c.get("minutes", 0)) / life(c)
+
+    need = sum(load(c)[0] for c in board)
+    need_min = sum(load(c)[1] for c in board)
+    target = daily_target(data)
+
+    # ---- pace: board chores actually done per day lately
+    tz = now.tzinfo
+    today = now.astimezone(tz).date()
+    first = min((datetime.fromisoformat(e["ts"]) for e in data["history"]), default=None)
+    window = PACE_DAYS
+    if first is not None:
+        window = max(1, min(PACE_DAYS, (today - first.astimezone(tz).date()).days + 1))
+    days = [(today - timedelta(days=i)).isoformat() for i in range(PACE_DAYS - 1, -1, -1)]
+    per_day = {d: {"chores": 0, "minutes": 0, "anytime": 0} for d in days}
+    for entry in data["history"]:
+        day = datetime.fromisoformat(entry["ts"]).astimezone(tz).date().isoformat()
+        if day not in per_day:
+            continue
+        chore = chores.get(entry["chore_id"])
+        if chore is not None and chore.get("adhoc"):
+            per_day[day]["anytime"] += 1
+        else:
+            per_day[day]["chores"] += 1
+            per_day[day]["minutes"] += int(entry.get("minutes", 0))
+    recent = days[-window:]
+    done = sum(per_day[d]["chores"] for d in recent)
+    done_min = sum(per_day[d]["minutes"] for d in recent)
+    pace = done / window if first is not None else None
+
+    # ---- breakdowns
+    tiers: dict[float, dict[str, Any]] = {}
+    rooms: dict[str, dict[str, Any]] = {}
+    behind: list[dict[str, Any]] = []
+    backlog = {"chores": 0, "minutes": 0, "new": 0}
+    for c in board:
+        per, per_min = load(c)
+        tier = tiers.setdefault(float(c.get("longevity_days", 7)), {
+            "days": float(c.get("longevity_days", 7)), "chores": 0, "per_day": 0.0, "minutes_per_day": 0.0,
+        })
+        tier["chores"] += 1
+        tier["per_day"] += per
+        tier["minutes_per_day"] += per_min
+        room = c.get("room") or "Anywhere"
+        r = rooms.setdefault(room, {
+            "room": room, "chores": 0, "per_day": 0.0, "minutes_per_day": 0.0, "behind": 0, "fresh": 0,
+        })
+        r["chores"] += 1
+        r["per_day"] += per
+        r["minutes_per_day"] += per_min
+        status = status_for(c, now)
+        if status == "fresh":
+            r["fresh"] += 1
+        else:
+            r["behind"] += 1
+            backlog["chores"] += 1
+            backlog["minutes"] += int(c.get("minutes", 0))
+            if status == "new":
+                backlog["new"] += 1
+        if status == "overdue":
+            since = days_since(c.get("last_done"), now) or 0
+            behind.append({
+                "id": c["id"], "name": c["name"], "room": room, "longevity_days": c.get("longevity_days", 7),
+                "days_since": since, "days_late": since - life(c), "minutes": c.get("minutes", 0),
+                "snoozed": _is_snoozed(c, now),
+            })
+    behind.sort(key=lambda b: -b["days_since"] / max(0.25, float(b["longevity_days"])))
+
+    # ---- suggestions: stretch whole repeat groups, shortest first, until the target is met
+    plan = []
+    running = need
+    for tier in sorted(tiers.values(), key=lambda t: t["days"]):
+        nxt = _next_step(tier["days"])
+        if nxt is None or running <= target + 1e-9:
+            continue
+        saves = tier["per_day"] - tier["per_day"] * tier["days"] / nxt
+        running -= saves
+        plan.append({
+            "from_days": tier["days"], "to_days": nxt, "chores": tier["chores"],
+            "saves_per_day": round(saves, 2), "per_day_after": round(running, 2),
+        })
+
+    # ---- biggest contributors, with what one step longer would save
+    contributors = []
+    for c in board:
+        per, per_min = load(c)
+        nxt = _next_step(life(c))
+        contributors.append({
+            "id": c["id"], "name": c["name"], "room": c.get("room") or "Anywhere",
+            "longevity_days": c.get("longevity_days", 7), "minutes": c.get("minutes", 0),
+            "per_day": round(per, 3), "minutes_per_day": round(per_min, 2),
+            "next_days": nxt, "saves_per_day": round(per - 1 / nxt, 3) if nxt else 0,
+        })
+    contributors.sort(key=lambda x: (-x["minutes_per_day"], -x["per_day"], x["name"]))
+
+    spare = target - need
+    return {
+        "need": {"chores": round(need, 2), "minutes": round(need_min, 1), "board_chores": len(board)},
+        "anytime": {
+            "chores": round(sum(load(c)[0] for c in anytime), 2),
+            "minutes": round(sum(load(c)[1] for c in anytime), 1),
+            "count": len(anytime),
+        },
+        "target": target,
+        "pace": {
+            "days": window if first is not None else 0,
+            "chores": round(pace, 2) if pace is not None else None,
+            "minutes": round(done_min / window, 1) if first is not None else None,
+            "daily": [{"date": d, **per_day[d]} for d in days],
+        },
+        # >1 means chores come round slower than their repeat time says
+        "stretch_at_target": round(need / target, 2) if target else None,
+        "stretch_at_pace": round(need / pace, 2) if pace else None,
+        "backlog": {
+            **backlog,
+            "days_at_target": round(backlog["chores"] / spare, 1) if spare > 0 and backlog["chores"] else None,
+        },
+        "tiers": sorted(
+            ({**t, "per_day": round(t["per_day"], 2), "minutes_per_day": round(t["minutes_per_day"], 1)}
+             for t in tiers.values()),
+            key=lambda t: t["days"],
+        ),
+        "rooms": sorted(
+            ({**r, "per_day": round(r["per_day"], 2), "minutes_per_day": round(r["minutes_per_day"], 1)}
+             for r in rooms.values()),
+            key=lambda r: -r["per_day"],
+        ),
+        "behind": behind[:10],
+        "behind_total": len(behind),
+        "plan": plan,
+        "contributors": contributors[:12],
+    }
+
+
 def all_rooms(data: dict[str, Any]) -> list[str]:
     """Configured rooms first, in their order, then any extra ones chores use."""
     rooms = list(data["settings"].get("rooms") or [])

@@ -57,6 +57,9 @@ class HomeglowStore:
     def stats(self, period: str) -> dict[str, Any]:
         return logic.stats(self.data, dt_util.now(), period)
 
+    def insights(self) -> dict[str, Any]:
+        return logic.insights(self.data, dt_util.now())
+
 
 def _read_house_lists(folder: Path) -> list[dict[str, Any]]:
     chores: list[dict[str, Any]] = []
