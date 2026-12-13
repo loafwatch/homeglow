@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.13.0";
+const VERSION = "0.14.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -59,6 +59,7 @@ class HomeglowPanel extends HTMLElement {
     this._arrived = new Set();
     this._confirm = null;
     this._select = null; // Set of chore ids while picking several on the Chores tab
+    this._query = ""; // Chores tab search text
   }
 
   set hass(hass) {
@@ -210,6 +211,8 @@ class HomeglowPanel extends HTMLElement {
     this._shell = true;
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("input", (e) => this._onInput(e));
+    // Enter in the search box just tucks the phone keyboard away; the list is already filtered.
+    this.shadowRoot.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.dataset?.search !== undefined) e.target.blur(); });
   }
 
   _render() {
@@ -220,11 +223,17 @@ class HomeglowPanel extends HTMLElement {
     root.getElementById("pill").innerHTML = this._data
       ? `<div class="pill" title="House glow"><ha-icon icon="mdi:white-balance-sunny"></ha-icon>${glow}%</div>` : "";
     const main = root.getElementById("main");
+    const typing = root.activeElement?.dataset?.search !== undefined ? root.activeElement.selectionStart : null;
     if (this._error) main.innerHTML = `<div class="empty">Homeglow couldn't load: ${esc(this._error)}</div>`;
     else if (!this._data) main.innerHTML = `<div class="empty">Loading…</div>`;
     else if (this._tab === "today") main.innerHTML = this._renderToday();
     else if (this._tab === "stats") main.innerHTML = this._renderStats();
     else main.innerHTML = this._renderChores();
+    if (typing !== null) {
+      // A background refresh redrew the list while someone was typing a search: keep the keyboard up.
+      const box = root.querySelector("[data-search]");
+      if (box) { box.focus(); box.setSelectionRange(typing, typing); }
+    }
     this._renderSheet();
     this._renderToast();
   }
@@ -372,12 +381,30 @@ class HomeglowPanel extends HTMLElement {
       </button>`;
   }
 
-  _renderChores() {
+  // Every word typed must appear in the chore's name, room or notes ("hoover living" finds the living room hoovering).
+  _matches(c) {
+    const words = this._query.toLowerCase().split(/\s+/).filter(Boolean);
+    if (!words.length) return true;
+    const hay = `${c.name} ${c.room} ${c.notes || ""}`.toLowerCase();
+    return words.every((w) => hay.includes(w));
+  }
+
+  _searchBox() {
+    return `
+      <div class="search">
+        <ha-icon icon="mdi:magnify"></ha-icon>
+        <input class="input" type="search" data-search value="${esc(this._query)}" placeholder="Search chores or rooms"
+          aria-label="Search chores" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="search">
+        <button class="icon-btn clear" data-action="clearsearch" aria-label="Clear search" ${this._query ? "" : "hidden"}><ha-icon icon="mdi:close-circle"></ha-icon></button>
+      </div>`;
+  }
+
+  // The part of the Chores tab that changes as you type, so it can be redrawn without the search box.
+  _choreList() {
     const all = this._data.chores;
-    const toCheck = all.filter((c) => c.review && !c.archived);
-    if (this._reviewOnly && !toCheck.length) this._reviewOnly = false;
-    const active = all.filter((c) => !c.archived && (!this._reviewOnly || c.review));
-    const archived = all.filter((c) => c.archived);
+    const searching = !!this._query.trim();
+    const active = all.filter((c) => !c.archived && (!this._reviewOnly || c.review) && this._matches(c));
+    const archived = all.filter((c) => c.archived && this._matches(c));
     const byRoom = {};
     for (const c of active) (byRoom[c.room] ||= []).push(c);
     const sel = this._select;
@@ -385,11 +412,35 @@ class HomeglowPanel extends HTMLElement {
       .filter((r) => byRoom[r])
       .map((r) => {
         const all = sel && byRoom[r].every((c) => sel.has(c.id));
-        const roomBtn = sel ? `<button class="chip small ${all ? "on" : ""}" data-action="pickroom" data-room="${esc(r)}">${all ? "Clear" : "Select all"}</button>` : "";
+        const roomBtn = sel ? `<button class="chip small ${all ? "on" : ""}" data-action="pickroom" data-room="${esc(r)}">${all ? "Clear" : searching ? "Select these" : "Select all"}</button>` : "";
         return `
         <div class="section-title ${sel ? "with-btn" : ""}"><span>${esc(r)} <span class="muted">· ${byRoom[r].length}</span></span>${roomBtn}</div>
         <div class="card list">${byRoom[r].map((c) => this._choreRow(c)).join("")}</div>`;
       }).join("");
+    if (searching) {
+      const n = active.length + (sel ? 0 : archived.length);
+      if (!n) return `<div class="empty">No chores match "${esc(this._query.trim())}".<br><button class="btn" data-action="clearsearch">Clear search</button></div>`;
+      const found = `<div class="muted search-count">${n} match${n === 1 ? "" : "es"}</div>`;
+      const arch = !sel && archived.length ? `
+        <div class="section-title">Archived <span class="muted">· ${archived.length}</span></div>
+        <div class="card list">${archived.map((c) => this._choreRow(c)).join("")}</div>` : "";
+      return found + groups + arch;
+    }
+    if (sel) return groups || '<div class="empty">No chores yet.</div>';
+    const archivedHtml = archived.length ? `
+      <details class="archived-box" ${this._showArchived ? "open" : ""}>
+        <summary class="section-title" data-action="togglearchived">Archived <span class="muted">· ${archived.length} · kept out of the board and stats</span></summary>
+        <div class="card list">${archived.map((c) => this._choreRow(c)).join("")}</div>
+      </details>` : "";
+    return (groups || '<div class="empty">No chores yet. Add one above.</div>') + archivedHtml;
+  }
+
+  _renderChores() {
+    const all = this._data.chores;
+    const toCheck = all.filter((c) => c.review && !c.archived);
+    if (this._reviewOnly && !toCheck.length) this._reviewOnly = false;
+    const sel = this._select;
+    const list = `<div id="chorelist">${this._choreList()}</div>`;
     if (sel) {
       const picked = this._picked();
       const pts = picked.reduce((n, c) => n + this._ptsFor(c), 0);
@@ -397,9 +448,10 @@ class HomeglowPanel extends HTMLElement {
       <div class="card banner select-intro">
         <ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon>
         <span class="body"><b>Pick everything you've done</b>
-          <span class="muted">Tap chores, or "Select all" for a whole room, then mark them done together.</span></span>
+          <span class="muted">Tap chores, or "Select all" for a whole room, then mark them done together. Search to find them faster.</span></span>
       </div>
-      ${groups || '<div class="empty">No chores yet.</div>'}
+      ${this._searchBox()}
+      ${list}
       <div class="select-bar">
         <button class="btn" data-action="selectcancel">Cancel</button>
         <span class="select-count">${picked.length ? `<b>${picked.length} selected</b><span class="muted">+${pts} pts</span>` : '<span class="muted">Nothing selected</span>'}</span>
@@ -413,11 +465,6 @@ class HomeglowPanel extends HTMLElement {
           <span class="muted">Tap one to check its time, effort and how often, then save. The badge goes once it's saved.</span></span>
         <button class="btn" data-action="reviewonly">${this._reviewOnly ? "Show all" : "Show these"}</button>
       </div>` : "";
-    const archivedHtml = archived.length ? `
-      <details class="archived-box" ${this._showArchived ? "open" : ""}>
-        <summary class="section-title" data-action="togglearchived">Archived <span class="muted">· ${archived.length} · kept out of the board and stats</span></summary>
-        <div class="card list">${archived.map((c) => this._choreRow(c)).join("")}</div>
-      </details>` : "";
     return `
       <div class="actions">
         <button class="btn primary big" data-action="add"><ha-icon icon="mdi:plus"></ha-icon> Add chore</button>
@@ -425,8 +472,8 @@ class HomeglowPanel extends HTMLElement {
         <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Settings</button>
       </div>
       ${banner}
-      ${groups || '<div class="empty">No chores yet. Add one above.</div>'}
-      ${archivedHtml}`;
+      ${this._searchBox()}
+      ${list}`;
   }
 
   _ptsFor(c) {
@@ -736,6 +783,11 @@ class HomeglowPanel extends HTMLElement {
   // ------------------------------------------------------------ events
 
   _onInput(e) {
+    if (e.target.dataset.search !== undefined) {
+      this._query = e.target.value;
+      this._redrawList();
+      return;
+    }
     const field = e.target.dataset.field;
     if (!field || !this._sheet) return;
     const s = this._sheet;
@@ -768,6 +820,16 @@ class HomeglowPanel extends HTMLElement {
     };
   }
 
+  // Redraw only the chore list, so the search box keeps focus and the phone keyboard stays up.
+  _redrawList() {
+    const root = this.shadowRoot;
+    const list = root.getElementById("chorelist");
+    if (!list) return;
+    list.innerHTML = this._choreList();
+    const clear = root.querySelector('.search [data-action="clearsearch"]');
+    if (clear) clear.hidden = !this._query;
+  }
+
   async _onClick(e) {
     const tabBtn = e.target.closest("[data-tab]");
     if (tabBtn) {
@@ -795,8 +857,16 @@ class HomeglowPanel extends HTMLElement {
         if (this._select.has(id)) this._select.delete(id); else this._select.add(id);
         break;
       }
+      case "clearsearch": {
+        this._query = "";
+        this._render();
+        const box = this.shadowRoot.querySelector("[data-search]");
+        if (box && !el.closest(".empty")) box.focus();
+        return;
+      }
       case "pickroom": {
-        const ids = this._data.chores.filter((c) => c.room === el.dataset.room && !c.archived).map((c) => c.id);
+        // While searching, "Select these" only takes the chores that are showing.
+        const ids = this._data.chores.filter((c) => c.room === el.dataset.room && !c.archived && this._matches(c)).map((c) => c.id);
         const all = ids.every((id) => this._select.has(id));
         for (const id of ids) { if (all) this._select.delete(id); else this._select.add(id); }
         break;
@@ -1055,6 +1125,13 @@ const STYLE = `
   .check.on { background:var(--hg-primary-bg, var(--primary-color)); border-color:transparent; color:var(--text-primary-color, #fff); }
   .section-title.with-btn { display:flex; align-items:center; justify-content:space-between; gap:8px; }
   .chip.small { min-height:36px; padding:0 12px; font-size:13px; font-weight:500; }
+  .search { position:relative; margin:14px 0 0; }
+  .search > ha-icon { position:absolute; left:14px; top:50%; transform:translateY(-50%); color:var(--secondary-text-color); pointer-events:none; }
+  .search .input { padding-left:46px; padding-right:48px; font-size:16px; background:var(--card-background-color); -webkit-appearance:none; appearance:none; }
+  .search .input::-webkit-search-cancel-button { display:none; }
+  .search .clear { position:absolute; right:2px; top:50%; transform:translateY(-50%); }
+  .search .clear[hidden] { display:none; }
+  .search-count { margin:12px 4px 0; font-size:13px; }
   .select-intro { margin-top:0; border-color:var(--primary-color); } .select-intro > ha-icon { color:var(--primary-color); }
   .select-bar { position:sticky; bottom:calc(12px + env(safe-area-inset-bottom)); z-index:4; margin-top:16px;
     display:flex; align-items:center; gap:10px; padding:10px; border-radius:30px;
