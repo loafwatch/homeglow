@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.14.0";
+const VERSION = "0.15.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -54,6 +54,7 @@ class HomeglowPanel extends HTMLElement {
     this._period = "week";
     this._data = null;
     this._stats = null;
+    this._insights = null;
     this._sheet = null; // {kind: "done"|"edit"|"rooms", ...}
     this._toast = null;
     this._arrived = new Set();
@@ -128,6 +129,7 @@ class HomeglowPanel extends HTMLElement {
         for (const c of this._data.board) if (!before.has(c.id)) this._arrived.add(c.id);
       }
       if (this._tab === "stats") this._stats = await this._hass.callWS({ type: "homeglow/stats", period: this._period });
+      if (this._tab === "insights") this._insights = await this._hass.callWS({ type: "homeglow/insights" });
       this._error = null;
     } catch (err) {
       this._error = err.message || String(err);
@@ -197,6 +199,7 @@ class HomeglowPanel extends HTMLElement {
       <nav class="tabs">
         <button data-tab="today">Today</button>
         <button data-tab="stats">Leaderboard</button>
+        <button data-tab="insights">Insights</button>
         <button data-tab="chores">Chores</button>
       </nav>
       <main id="main"></main>
@@ -228,6 +231,7 @@ class HomeglowPanel extends HTMLElement {
     else if (!this._data) main.innerHTML = `<div class="empty">Loading…</div>`;
     else if (this._tab === "today") main.innerHTML = this._renderToday();
     else if (this._tab === "stats") main.innerHTML = this._renderStats();
+    else if (this._tab === "insights") main.innerHTML = this._renderInsights();
     else main.innerHTML = this._renderChores();
     if (typing !== null) {
       // A background refresh redrew the list while someone was typing a search: keep the keyboard up.
@@ -363,6 +367,129 @@ class HomeglowPanel extends HTMLElement {
         <div class="card"><div class="section-title flat">Room glow</div>${rooms || '<div class="muted">No chores yet.</div>'}</div>
         <div class="card"><div class="section-title flat">Recently done</div>${recent}</div>
       </div>`;
+  }
+
+
+  // ------------------------------------------------------------ insights
+
+  _renderInsights() {
+    const s = this._insights;
+    if (!s) return `<div class="empty">Loading…</div>`;
+    if (!s.need.board_chores) return `<div class="empty">Add some chores and this page works out how much the house needs each day.</div>`;
+    const n1 = (v) => (v == null ? "–" : v >= 10 ? Math.round(v) : Math.round(v * 10) / 10);
+    const minsD = (m) => mins(Math.round(m));
+    const need = s.need.chores, target = s.target, pace = s.pace.chores;
+    const tierNoun = (d) => ({ 7: "weekly", 14: "fortnightly", 30: "monthly", 90: "3-monthly", 180: "6-monthly", 365: "yearly" }[d] || `every-${n1(d)}-day`);
+    const everyLabel = (d) => ({ 7: "Weekly", 14: "Every 2 weeks", 30: "Monthly", 90: "Every 3 months", 180: "Every 6 months", 365: "Yearly" }[d] || `Every ${n1(d)} days`);
+    const span = (d) => (d < 14 ? `${Math.round(d)} days` : d < 60 ? `${Math.round(d / 7)} weeks` : `${Math.round(d / 30)} months`);
+    const late = (d) => (d < 1.5 ? "a day" : d < 14 ? `${Math.round(d)} days` : d < 60 ? `${Math.round(d / 7)} weeks` : `${Math.round(d / 30)} months`);
+
+    // Verdict: does the target (and the actual pace) cover what the list needs?
+    const fits = target >= need - 0.05;
+    let verdict;
+    if (fits) {
+      verdict = `${target} a day covers it${target - need >= 0.1 ? ` with ${n1(target - need)} to spare` : ""}.`;
+      if (s.backlog.chores) verdict += s.backlog.days_at_target
+        ? ` The ${s.backlog.chores} chores already due would be caught up in about ${span(s.backlog.days_at_target)}.`
+        : "";
+    } else {
+      verdict = `${target} a day is ${Math.round((target / need) * 100)}% of what the list needs, so a weekly chore really comes round every ${Math.round(7 * s.stretch_at_target)} days.`;
+    }
+    const paceLine = pace == null ? "Tick a few chores off and your pace shows here."
+      : `Lately (${s.pace.days} day${s.pace.days === 1 ? "" : "s"}) the house has done ${n1(pace)} a day${pace >= need - 0.05 ? ", enough to keep on top 🎉" : s.stretch_at_pace ? `: everything slips to about ${n1(s.stretch_at_pace)}× its repeat time` : ""}.`;
+
+    // Needed vs target vs pace, one scale.
+    const top = Math.max(need, target, pace || 0) * 1.1 || 1;
+    const meter = (label, v, cls, sub) => `
+      <div class="meter"><span class="ml">${label}</span>
+        <div class="bar small"><span class="${cls}" style="width:${v == null ? 0 : (100 * v) / top}%"></span></div>
+        <b>${n1(v)}</b><span class="muted ms">${sub}</span></div>`;
+
+    // Last 14 days, chores per day, with the "needed" line.
+    const daily = s.pace.daily;
+    const dTop = Math.max(need, target, ...daily.map((d) => d.chores)) * 1.15 || 1;
+    const wd = ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"];
+    const cols = daily.map((d) => {
+      const date = new Date(d.date + "T12:00:00");
+      const tip = `${date.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" })}: ${d.chores} chore${d.chores === 1 ? "" : "s"}, ${mins(d.minutes)}${d.anytime ? ` (+${d.anytime} anytime)` : ""}`;
+      return `<div class="col" title="${esc(tip)}"><div class="colbar ${d.chores >= need ? "ok" : ""}" style="height:${(100 * d.chores) / dTop}%">${d.chores ? `<i>${d.chores}</i>` : ""}</div><span>${wd[date.getDay()]}</span></div>`;
+    }).join("");
+    const chart = `
+      <div class="daychart" role="img" aria-label="Chores done each day for the last ${daily.length} days">
+        <div class="ref need" style="bottom:${(100 * need) / dTop}%"><span>needed ${n1(need)}</span></div>
+        ${fits && Math.abs(target - need) < 0.3 ? "" : `<div class="ref target" style="bottom:${(100 * target) / dTop}%"><span>target ${target}</span></div>`}
+        ${cols}
+      </div>`;
+
+    const totalPer = s.tiers.reduce((a, t) => a + t.per_day, 0) || 1;
+    const tiers = s.tiers.map((t) => `
+      <div class="lrow"><span><b>${everyLabel(t.days)}</b><span class="muted">${t.chores} chore${t.chores === 1 ? "" : "s"}</span></span>
+        <div class="bar small"><span style="width:${(100 * t.per_day) / totalPer}%"></span></div>
+        <span class="lv"><span><b>${n1(t.per_day)}</b>/day</span><span class="muted">${minsD(t.minutes_per_day)} · ${Math.round((100 * t.per_day) / totalPer)}%</span></span></div>`).join("");
+
+    const plan = fits
+      ? `<div class="muted">Your list fits in ${target} a day. Stretch less, or add chores, if you like.</div>`
+      : s.plan.length ? `<ol class="plan">${s.plan.map((p) => `
+          <li><b>${p.chores} ${tierNoun(p.from_days)} chore${p.chores === 1 ? "" : "s"}</b> → ${repeatLabel(p.to_days).replace(/^(\d)/, "every $1")}
+            <span class="muted">saves ${n1(p.saves_per_day)} a day, leaving ${n1(p.per_day_after)}${p.per_day_after <= target + 0.05 ? " ✓" : ""}</span></li>`).join("")}</ol>
+          <div class="muted small-note">Keep the ones that matter most (floors, the loo) as they are and stretch the time takers below instead. Tap a chore to change how often it repeats.</div>`
+      : `<div class="muted">Everything already repeats as slowly as it can. Try fewer chores or a bigger daily target.</div>`;
+
+    const contributors = s.contributors.map((c) => `
+      <button class="row" data-action="edit" data-id="${c.id}">
+        <span class="body"><span class="name">${esc(c.name)}</span>
+          <span class="muted">${esc(c.room)} · ${repeatLabel(c.longevity_days)} · ${mins(c.minutes)}${c.next_days ? ` · ${repeatLabel(c.next_days).replace(/^(\d)/, "every $1")} saves ${minsD(c.minutes_per_day - c.minutes / c.next_days)} a day` : ""}</span></span>
+        <span class="lv"><span><b>${minsD(c.minutes_per_day)}</b>/day</span></span>
+      </button>`).join("");
+
+    const roomTop = Math.max(...s.rooms.map((r) => r.per_day)) || 1;
+    const rooms = s.rooms.map((r) => `
+      <div class="lrow"><span><b>${esc(r.room)}</b><span class="muted">${r.chores} chores${r.behind ? ` · <span class="due-t">${r.behind} due</span>` : ""}</span></span>
+        <div class="bar small"><span style="width:${(100 * r.per_day) / roomTop}%"></span></div>
+        <span class="lv"><span><b>${n1(r.per_day)}</b>/day</span><span class="muted">${minsD(r.minutes_per_day)}</span></span></div>`).join("");
+
+    const behind = s.behind.length ? s.behind.map((b) => `
+      <button class="row" data-action="open" data-id="${b.id}">
+        <span class="ico small overdue"><ha-icon icon="mdi:clock-alert-outline"></ha-icon></span>
+        <span class="body"><span class="name">${esc(b.name)}</span>
+          <span class="muted">${esc(b.room)} · ${repeatLabel(b.longevity_days)} · done ${ago(b.days_since).toLowerCase()}${b.snoozed ? " · marked not required" : ""}</span></span>
+        <span class="status overdue">${late(b.days_late)} late</span>
+      </button>`).join("") + (s.behind_total > s.behind.length ? `<div class="muted small-note">and ${s.behind_total - s.behind.length} more</div>` : "")
+      : `<div class="muted">Nothing is badly overdue. Lovely.</div>`;
+
+    return `
+      <div class="card insight-hero ${fits ? "ok" : "short"}">
+        <div class="hero-head">
+          <div><div class="muted">To keep on top of ${s.need.board_chores} chores</div>
+            <div class="big"><b>${n1(need)}</b> a day <span class="muted">· ${minsD(s.need.minutes)}</span></div></div>
+          <div class="stepper" title="Daily target">
+            <span class="muted">Daily target</span>
+            <div><button class="icon-btn" data-action="target" data-step="-1" aria-label="Lower target"><ha-icon icon="mdi:minus"></ha-icon></button>
+            <b>${target}</b>
+            <button class="icon-btn" data-action="target" data-step="1" aria-label="Raise target"><ha-icon icon="mdi:plus"></ha-icon></button></div>
+          </div>
+        </div>
+        ${meter("Needed", need, "need", minsD(s.need.minutes))}
+        ${meter("Target", target, "target", "")}
+        ${meter("Your pace", pace, pace != null && pace >= need - 0.05 ? "good" : "pace", pace == null ? "" : minsD(s.pace.minutes))}
+        <div class="verdict"><ha-icon icon="${fits ? "mdi:check-circle" : "mdi:alert-circle"}"></ha-icon><span>${verdict} ${paceLine}</span></div>
+        ${s.anytime.count ? `<div class="muted small-note">Plus about ${minsD(s.anytime.minutes)} a day of Anytime jobs (${s.anytime.count}), which never go on the list.</div>` : ""}
+      </div>
+      <div class="totals">
+        <div class="card stat"><b>${s.backlog.chores}</b><span>due now${s.backlog.new ? ` (${s.backlog.new} never done)` : ""}</span></div>
+        <div class="card stat"><b>${minsD(s.backlog.minutes)}</b><span>to catch up</span></div>
+        <div class="card stat"><b>${s.behind_total}</b><span>badly overdue</span></div>
+      </div>
+      <div class="card"><div class="section-title flat">Last ${daily.length} days</div>${chart}</div>
+      <div class="two">
+        <div class="card"><div class="section-title flat">Where the load comes from</div>${tiers}</div>
+        <div class="card"><div class="section-title flat">${fits ? "Daily target" : `Ways to get to ${target} a day`}</div>${plan}</div>
+      </div>
+      <div class="two">
+        <div class="card"><div class="section-title flat">Biggest time takers <span class="muted">· tap to tune</span></div><div class="list">${contributors}</div></div>
+        <div class="card"><div class="section-title flat">Falling behind <span class="muted">· tap to mark done</span></div><div class="list">${behind}</div></div>
+      </div>
+      <div class="card" style="margin-top:20px"><div class="section-title flat">By room</div>${rooms}</div>`;
   }
 
   // ------------------------------------------------------------ chores list
@@ -837,7 +964,7 @@ class HomeglowPanel extends HTMLElement {
       this._confirm = null;
       this._select = null;
       this._render();
-      if (this._tab === "stats") this._refresh();
+      if (this._tab === "stats" || this._tab === "insights") this._refresh();
       return;
     }
     const el = e.target.closest("[data-action]");
@@ -944,6 +1071,12 @@ class HomeglowPanel extends HTMLElement {
         this._render();
         this._refresh();
         return;
+      case "target": {
+        const t = Math.min(50, Math.max(1, (this._insights?.target || 5) + Number(el.dataset.step)));
+        if (this._insights) this._insights.target = t;
+        await this._ws({ type: "homeglow/settings", daily_target: t });
+        return;
+      }
       case "add": this._openEdit(null); break;
       case "edit": this._openEdit(el.dataset.id); break;
       case "close": this._sheet = null; break;
@@ -1229,6 +1362,35 @@ const STYLE = `
   .party-tap { font-size:12px; color:var(--secondary-text-color); margin-top:10px; opacity:.8; }
   .party.calm .party-bloom { animation:none; opacity:.8; transform:translate(-50%,-50%) scale(1); }
   .party.calm .party-card, .party.calm .party-sun, .party.calm .party-big { animation:none; }
+  .insight-hero { margin-bottom:12px; }
+  .hero-head { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
+  .big { font-size:18px; margin-top:2px; } .big b { font-size:34px; }
+  .stepper { display:flex; flex-direction:column; align-items:center; gap:2px; font-size:13px; }
+  .stepper > div { display:flex; align-items:center; gap:6px; } .stepper b { font-size:22px; min-width:28px; text-align:center; }
+  .meter { display:grid; grid-template-columns:84px 1fr 40px 56px; gap:10px; align-items:center; margin:8px 0; font-size:14px; }
+  .meter b { text-align:right; } .ms { font-size:12px; }
+  .bar span.need { background:var(--primary-color); } .bar span.target { background:var(--hg-glow); }
+  .bar span.good { background:var(--hg-fresh); } .bar span.pace { background:var(--hg-due); }
+  .verdict { display:flex; gap:10px; align-items:flex-start; margin-top:12px; font-size:15px; line-height:1.4; }
+  .verdict ha-icon { flex-shrink:0; --mdc-icon-size:22px; }
+  .insight-hero.ok .verdict ha-icon { color:var(--hg-fresh); } .insight-hero.short .verdict ha-icon { color:var(--hg-due); }
+  .small-note { font-size:13px; margin-top:8px; }
+  .totals + .card { margin-top:12px; }
+  .daychart { position:relative; display:flex; align-items:flex-end; gap:4px; height:150px; padding-top:8px; margin-top:8px; }
+  .daychart .col { flex:1; height:100%; display:flex; flex-direction:column; justify-content:flex-end; align-items:center; gap:4px; position:relative; z-index:1; }
+  .daychart .col span { font-size:11px; color:var(--secondary-text-color); height:14px; }
+  .colbar { width:100%; max-width:28px; border-radius:4px 4px 0 0; background:var(--hg-due); min-height:2px; position:relative; }
+  .colbar.ok { background:var(--hg-fresh); }
+  .colbar i { position:absolute; top:-16px; left:0; right:0; text-align:center; font-style:normal; font-size:11px; color:var(--secondary-text-color); }
+  .daychart .ref { position:absolute; left:0; right:0; border-top:2px dashed var(--primary-color); margin-bottom:18px; z-index:2; pointer-events:none; }
+  .daychart .ref.target { border-top-color:var(--hg-glow); }
+  .daychart .ref span { position:absolute; right:0; top:-18px; font-size:11px; background:var(--card-background-color, #fff); padding:0 4px; border-radius:4px; color:var(--secondary-text-color); }
+  .lrow { display:grid; grid-template-columns:minmax(110px, 38%) 1fr 92px; gap:10px; align-items:center; margin:10px 0; font-size:14px; }
+  .lrow > span:first-child { display:flex; flex-direction:column; } .lrow .muted { font-size:12px; }
+  .lv { text-align:right; white-space:nowrap; display:flex; flex-direction:column; align-items:flex-end; font-size:13px; } .lv b { font-size:15px; }
+  .due-t { color:var(--hg-due); }
+  .plan { margin:6px 0 0; padding-left:20px; } .plan li { margin:8px 0; line-height:1.4; } .plan .muted { display:block; font-size:13px; }
+  .list .row { width:100%; padding:10px 0; }
   @media (prefers-reduced-motion: reduce) {
     .party, .party * { animation-duration:.01ms !important; animation-iteration-count:1 !important; }
     .party-bloom { opacity:.8; transform:translate(-50%,-50%) scale(1); }
