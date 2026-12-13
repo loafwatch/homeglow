@@ -59,6 +59,31 @@ Copy `custom_components/homeglow` into your Home Assistant `config/custom_compon
 - Homeglow is a normal HA panel, so it works anywhere HA does: the companion app, your VPS URL, or the wall panel. Nothing extra needs exposing.
 - On the wall panel, point the kiosk browser or HA app at `/homeglow`. Every screen updates live when anyone ticks something off.
 
+### On a dashboard (great for phones)
+
+Homeglow also comes as a dashboard card, so it can be a page of any dashboard, for example a phone dashboard with a bottom navigation bar. There's nothing to add under Resources: Homeglow loads the card for you.
+
+1. Edit your dashboard and add a new view. Set its **View type** to **Panel (single card)**.
+2. Add the card in YAML:
+
+   ```yaml
+   type: custom:homeglow-card
+   ```
+
+The card has no header of its own and leaves room at the bottom for a fixed bottom bar. A panel view shows only one card, so if you use a bottom bar card (such as Navbar card), put both in a vertical stack:
+
+```yaml
+- title: Homeglow
+  path: homeglow
+  type: panel
+  cards:
+    - type: vertical-stack
+      cards:
+        - type: custom:homeglow-card
+        - type: custom:navbar-card
+          # ...your usual navbar settings
+```
+
 ## Your chore list
 
 You can type chores in the app, or load a whole list at once from JSON files:
