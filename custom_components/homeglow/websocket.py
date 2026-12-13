@@ -62,6 +62,12 @@ def ws_stats(hass, connection, msg) -> None:
     connection.send_result(msg["id"], _store(hass).stats(msg["period"]))
 
 
+@websocket_api.websocket_command({vol.Required("type"): "homeglow/insights"})
+@callback
+def ws_insights(hass, connection, msg) -> None:
+    connection.send_result(msg["id"], _store(hass).insights())
+
+
 @websocket_api.websocket_command({vol.Required("type"): "homeglow/subscribe"})
 @callback
 def ws_subscribe(hass, connection, msg) -> None:
@@ -178,6 +184,7 @@ async def ws_delete(hass, connection, msg) -> None:
         vol.Optional("board_size"): vol.All(vol.Coerce(int), vol.Range(min=1, max=12)),
         vol.Optional("rooms"): [vol.All(str, vol.Length(min=1, max=40))],
         vol.Optional("hidden_people"): [str],
+        vol.Optional("daily_target"): vol.All(vol.Coerce(int), vol.Range(min=1, max=50)),
     }
 )
 @websocket_api.async_response
@@ -185,6 +192,8 @@ async def ws_settings(hass, connection, msg) -> None:
     def apply(data: dict[str, Any], now) -> dict[str, Any]:
         if "board_size" in msg:
             data["settings"]["board_size"] = msg["board_size"]
+        if "daily_target" in msg:
+            data["settings"]["daily_target"] = msg["daily_target"]
         if "hidden_people" in msg:
             data["settings"]["hidden_people"] = list(dict.fromkeys(msg["hidden_people"]))
         if "rooms" in msg:
@@ -210,7 +219,7 @@ async def ws_unclear(hass, connection, msg) -> None:
 
 
 COMMANDS = (
-    ws_board, ws_stats, ws_subscribe, ws_complete, ws_complete_many, ws_undo, ws_undo_many, ws_not_required,
+    ws_board, ws_stats, ws_insights, ws_subscribe, ws_complete, ws_complete_many, ws_undo, ws_undo_many, ws_not_required,
     ws_add, ws_update, ws_delete, ws_settings, ws_refresh, ws_unclear,
 )
 

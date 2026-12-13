@@ -292,3 +292,62 @@ def test_versions_match():
     const = re.search(r'VERSION = "([^"]+)"', (root / "const.py").read_text()).group(1)
     js = re.search(r'const VERSION = "([^"]+)"', (root / "frontend" / "homeglow-panel.js").read_text()).group(1)
     assert manifest == const == js
+
+
+def _house(*specs):
+    data = logic.empty_data()
+    for name, days, minutes, extra in specs:
+        logic.add_chore(data, {"name": name, "room": "Kitchen", "minutes": minutes,
+                               "effort": 2, "longevity_days": days, **extra}, NOW, fill=False)
+    return data
+
+
+def test_insights_need_leaves_out_anytime_and_archived():
+    data = _house(
+        ("Weekly", 7, 14, {}), ("Monthly", 30, 30, {}),
+        ("Laundry", 7, 10, {"adhoc": True}), ("Old", 7, 10, {"archived": True}),
+    )
+    ins = logic.insights(data, NOW)
+    assert ins["need"]["board_chores"] == 2
+    assert ins["need"]["chores"] == round(1 / 7 + 1 / 30, 2)
+    assert ins["need"]["minutes"] == round(14 / 7 + 30 / 30, 1)
+    assert ins["anytime"]["count"] == 1
+    assert ins["pace"]["chores"] is None  # nothing done yet
+    assert ins["backlog"]["chores"] == 2 and ins["backlog"]["new"] == 2
+    assert [t["days"] for t in ins["tiers"]] == [7, 30]
+
+
+def test_insights_pace_counts_board_chores_only():
+    data = _house(("Weekly", 7, 10, {}), ("Laundry", 7, 10, {"adhoc": True}))
+    weekly, laundry = list(data["chores"])
+    logic.complete(data, weekly, ME, NOW - timedelta(days=1))
+    logic.complete(data, weekly, ME, NOW)
+    logic.complete(data, laundry, ME, NOW)
+    ins = logic.insights(data, NOW)
+    assert ins["pace"]["days"] == 2
+    assert ins["pace"]["chores"] == 1.0
+    assert ins["pace"]["daily"][-1] == {"date": NOW.date().isoformat(), "chores": 1, "minutes": 10, "anytime": 1}
+    assert len(ins["pace"]["daily"]) == logic.PACE_DAYS
+
+
+def test_insights_plan_stretches_shortest_repeats_until_target():
+    data = _house(*[(f"W{i}", 7, 10, {}) for i in range(56)])  # 8 a day
+    data["settings"]["daily_target"] = 5
+    ins = logic.insights(data, NOW)
+    assert ins["need"]["chores"] == 8
+    assert ins["stretch_at_target"] == 1.6
+    assert ins["plan"][0]["from_days"] == 7 and ins["plan"][0]["to_days"] == 14
+    assert ins["plan"][0]["per_day_after"] == 4
+    assert ins["backlog"]["days_at_target"] is None  # can't catch up at 5 a day
+    assert ins["contributors"][0]["next_days"] == 14
+
+
+def test_insights_behind_lists_overdue_most_late_first():
+    data = _house(("A", 7, 10, {}), ("B", 30, 10, {}), ("C", 7, 10, {}))
+    a, b, c = list(data["chores"])
+    data["chores"][a]["last_done"] = (NOW - timedelta(days=15)).isoformat()
+    data["chores"][b]["last_done"] = (NOW - timedelta(days=90)).isoformat()
+    data["chores"][c]["last_done"] = NOW.isoformat()
+    ins = logic.insights(data, NOW)
+    assert [x["name"] for x in ins["behind"]] == ["B", "A"]
+    assert ins["rooms"][0]["behind"] == 2 and ins["rooms"][0]["fresh"] == 1
