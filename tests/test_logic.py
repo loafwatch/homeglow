@@ -351,3 +351,25 @@ def test_insights_behind_lists_overdue_most_late_first():
     ins = logic.insights(data, NOW)
     assert [x["name"] for x in ins["behind"]] == ["B", "A"]
     assert ins["rooms"][0]["behind"] == 2 and ins["rooms"][0]["fresh"] == 1
+
+
+def test_board_view_says_who_did_it_last():
+    data = seeded()
+    cid = data["board"][0]
+    other = data["board"][1]
+    sam = [{"id": "person.sam", "name": "Sam"}]
+    logic.complete(data, cid, ME, NOW - timedelta(days=3))
+    second = logic.complete(data, cid, sam, NOW - timedelta(days=1))
+    view = logic.board_view(data, NOW)
+    card = next(c for c in view["board"] if c["id"] == cid)
+    assert card["last_by"] == sam and round(card["days_since"]) == 1
+    assert next(c for c in view["chores"] if c["id"] == cid)["last_by"] == sam
+    assert next(c for c in view["board"] if c["id"] == other)["last_by"] == []
+    # Undo goes back to the previous person.
+    logic.undo(data, second["id"], NOW)
+    card = next(c for c in logic.board_view(data, NOW)["chores"] if c["id"] == cid)
+    assert card["last_by"] == ME
+    # A date set by hand (no logged completion) has nobody against it.
+    data["chores"][cid]["last_done"] = (NOW - timedelta(days=2)).isoformat()
+    card = next(c for c in logic.board_view(data, NOW)["chores"] if c["id"] == cid)
+    assert card["last_by"] == []
