@@ -451,14 +451,32 @@ def delete_chore(data: dict[str, Any], chore_id: str, now: datetime) -> None:
 # ---------------------------------------------------------------- views
 
 
-def chore_view(chore: dict[str, Any], now: datetime) -> dict[str, Any]:
+def chore_view(
+    chore: dict[str, Any], now: datetime, last_by: list[dict[str, str]] | None = None
+) -> dict[str, Any]:
     return {
         **{k: v for k, v in chore.items() if k != "skip_until"},
         "points": points_for(chore),
         "status": status_for(chore, now),
         "days_since": days_since(chore.get("last_done"), now),
         "snoozed": _is_snoozed(chore, now),
+        "last_by": last_by or [],
     }
+
+
+def last_done_by(data: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
+    """Who did each chore last: the people on the history entry that set its last_done.
+
+    Chores whose last_done didn't come from a logged completion (imported or
+    edited by hand) have no entry here.
+    """
+    chores = data["chores"]
+    out: dict[str, list[dict[str, str]]] = {}
+    for entry in data["history"]:
+        chore = chores.get(entry.get("chore_id"))
+        if chore and chore.get("last_done") == entry.get("ts"):
+            out[entry["chore_id"]] = entry.get("people") or []
+    return out
 
 
 def glow(data: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -731,18 +749,19 @@ def all_rooms(data: dict[str, Any]) -> list[str]:
 
 def board_view(data: dict[str, Any], now: datetime) -> dict[str, Any]:
     chores = data["chores"]
+    by = last_done_by(data)
     return {
         "board": [
-            {**chore_view(chores[cid], now), "cleared": data.get("cleared", {}).get(cid)}
+            {**chore_view(chores[cid], now, by.get(cid)), "cleared": data.get("cleared", {}).get(cid)}
             for cid in data["board"] if cid in chores
         ],
         "round_done": round_done(data),
         "chores": sorted(
-            (chore_view(c, now) for c in chores.values()),
+            (chore_view(c, now, by.get(c["id"])) for c in chores.values()),
             key=lambda c: (c.get("room") or "", c["name"].lower()),
         ),
         "anytime": sorted(
-            (chore_view(c, now) for c in chores.values() if c.get("adhoc") and not c.get("archived")),
+            (chore_view(c, now, by.get(c["id"])) for c in chores.values() if c.get("adhoc") and not c.get("archived")),
             key=lambda c: c["name"].lower(),
         ),
         "rooms": all_rooms(data),

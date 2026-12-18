@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.16.0";
+const VERSION = "0.17.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -59,7 +59,7 @@ class HomeglowPanel extends HTMLElement {
     this._toast = null;
     this._arrived = new Set();
     this._confirm = null;
-    this._select = null; // Set of chore ids while picking several on the Chores tab
+    this._select = new Set(); // chores ticked on Today or the Chores tab, waiting for "Mark done"
     this._query = ""; // Chores tab search text
   }
 
@@ -215,7 +215,15 @@ class HomeglowPanel extends HTMLElement {
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("input", (e) => this._onInput(e));
     // Enter in the search box just tucks the phone keyboard away; the list is already filtered.
-    this.shadowRoot.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.dataset?.search !== undefined) e.target.blur(); });
+    this.shadowRoot.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && e.target.dataset?.search !== undefined) { e.target.blur(); return; }
+      // Cards, rows and ticks are divs/spans so a tick can sit inside a card: give them button keys.
+      const role = e.target.getAttribute?.("role");
+      if ((e.key === "Enter" || e.key === " ") && (role === "button" || role === "checkbox") && e.target.dataset?.action) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
   }
 
   _render() {
@@ -272,9 +280,12 @@ class HomeglowPanel extends HTMLElement {
   _choreCard(c) {
     if (c.cleared) return this._clearedCard(c);
     const dots = [1, 2, 3, 4, 5].map((i) => `<i class="${i <= c.effort ? "on" : ""}"></i>`).join("");
+    const on = this._select.has(c.id);
+    const last = c.last_done ? `${c.status === "fresh" ? "" : `${STATUS_TEXT[c.status]} · `}${this._lastDone(c)}` : STATUS_TEXT.new;
     return `
-      <div role="button" tabindex="0" class="card chore ${c.status} ${this._arrived.has(c.id) ? "arrive" : ""}" data-action="open" data-id="${c.id}">
+      <div role="button" tabindex="0" class="card chore ${c.status} ${on ? "picked" : ""} ${this._arrived.has(c.id) ? "arrive" : ""}" data-action="open" data-id="${c.id}">
         <button class="edit-btn" data-action="edit" data-id="${c.id}" title="Edit chore"><ha-icon icon="mdi:pencil-outline"></ha-icon></button>
+        ${this._tick(c, "tick-btn")}
         <span class="ico ${c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
         <span class="body">
           <span class="name">${esc(c.name)}</span>
@@ -285,7 +296,35 @@ class HomeglowPanel extends HTMLElement {
             <span class="pts">+${c.points}</span>
           </span>
         </span>
-        <span class="status ${c.status}">${c.status === "fresh" ? ago(c.days_since) : c.last_done ? `${STATUS_TEXT[c.status]} · ${ago(c.days_since)}` : STATUS_TEXT.new}</span>
+        <span class="status ${c.status}">${last}</span>
+      </div>`;
+  }
+
+  // "Last done 3 days ago by Sam", or without the name when nobody was logged against it.
+  _lastDone(c) {
+    if (!c.last_done) return "Never done";
+    const when = ago(c.days_since);
+    const who = (c.last_by || []).map((p) => this._personById(p.id, p.name).name.split(" ")[0]).join(" & ");
+    return `Last done ${when.charAt(0).toLowerCase()}${when.slice(1)}${who ? ` by ${esc(who)}` : ""}`;
+  }
+
+  // The always-on tick: tap to add a chore to the "Mark done" pile, tap the card itself to log it on its own.
+  _tick(c, cls = "") {
+    const on = this._select.has(c.id);
+    return `<span class="check ${cls} ${on ? "on" : ""}" role="checkbox" tabindex="0" aria-checked="${on}" aria-label="Tick ${esc(c.name)}"
+      data-action="pick" data-id="${c.id}"><ha-icon icon="mdi:check-bold"></ha-icon></span>`;
+  }
+
+  // Shown on Today and Chores once anything is ticked.
+  _selectBar() {
+    const picked = this._picked();
+    if (!picked.length) return "";
+    const pts = picked.reduce((n, c) => n + this._ptsFor(c), 0);
+    return `
+      <div class="select-bar">
+        <button class="btn" data-action="selectcancel">Clear</button>
+        <span class="select-count"><b>${picked.length} ticked</b><span class="muted">+${pts} pts</span></span>
+        <button class="btn primary" data-action="bulkopen"><ha-icon icon="mdi:check-bold"></ha-icon> Mark done</button>
       </div>`;
   }
 
@@ -309,7 +348,8 @@ class HomeglowPanel extends HTMLElement {
       <div class="section-title">${title}</div>
       ${finish}
       <div class="grid">${board.map((c) => this._choreCard(c)).join("")}</div>
-      ${this._anytime()}`;
+      ${this._anytime()}
+      ${this._selectBar()}`;
   }
 
   _anytime() {
@@ -318,10 +358,11 @@ class HomeglowPanel extends HTMLElement {
     return `
       <div class="section-title">Anytime chores <span class="muted">· everyday jobs, log them for points</span></div>
       <div class="anytime-grid">${list.map((c) => `
-        <button class="card mini" data-action="open" data-id="${c.id}">
+        <div role="button" tabindex="0" class="card mini ${this._select.has(c.id) ? "picked" : ""}" data-action="open" data-id="${c.id}">
           <span class="ico small anytime"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
-          <span class="body"><span class="name">${esc(c.name)}</span><span class="muted">${ago(c.days_since)} · +${c.points}</span></span>
-        </button>`).join("")}</div>`;
+          <span class="body"><span class="name">${esc(c.name)}</span><span class="muted">${this._lastDone(c)} · +${c.points}</span></span>
+          ${this._tick(c)}
+        </div>`).join("")}</div>`;
   }
 
   // ------------------------------------------------------------ stats
@@ -495,17 +536,15 @@ class HomeglowPanel extends HTMLElement {
   // ------------------------------------------------------------ chores list
 
   _choreRow(c) {
-    const picking = this._select && !c.archived;
-    const on = picking && this._select.has(c.id);
+    const on = !c.archived && this._select.has(c.id);
     return `
-      <button class="row ${c.archived ? "archived" : ""} ${on ? "picked" : ""}" data-action="${picking ? "pick" : "edit"}" data-id="${c.id}"
-        ${picking ? `role="checkbox" aria-checked="${on}"` : ""}>
-        ${picking ? `<span class="check ${on ? "on" : ""}"><ha-icon icon="mdi:check-bold"></ha-icon></span>` : ""}
+      <div role="button" tabindex="0" class="row ${c.archived ? "archived" : ""} ${on ? "picked" : ""}" data-action="edit" data-id="${c.id}">
         <span class="ico small ${c.adhoc ? "anytime" : c.status}"><ha-icon icon="${esc(c.icon || guessIcon(c.name))}"></ha-icon></span>
         <span class="body"><span class="name">${esc(c.name)}${c.review ? ' <span class="badge">Check me</span>' : ""}</span>
-          <span class="muted">${c.adhoc ? "Anytime" : repeatLabel(c.longevity_days)} · ${mins(c.minutes)} · ${EFFORT[c.effort - 1]} · ${c.archived ? "Archived" : ago(c.days_since)}</span></span>
+          <span class="muted">${c.adhoc ? "Anytime" : repeatLabel(c.longevity_days)} · ${mins(c.minutes)} · ${EFFORT[c.effort - 1]} · ${c.archived ? "Archived" : this._lastDone(c)}</span></span>
         <span class="dot ${c.archived || c.adhoc ? "" : c.status}"></span>
-      </button>`;
+        ${c.archived ? "" : this._tick(c)}
+      </div>`;
   }
 
   // Every word typed must appear in the chore's name, room or notes ("hoover living" finds the living room hoovering).
@@ -534,26 +573,25 @@ class HomeglowPanel extends HTMLElement {
     const archived = all.filter((c) => c.archived && this._matches(c));
     const byRoom = {};
     for (const c of active) (byRoom[c.room] ||= []).push(c);
-    const sel = this._select;
+    const sel = this._select.size ? this._select : null;
     const groups = this._data.rooms
       .filter((r) => byRoom[r])
       .map((r) => {
         const all = sel && byRoom[r].every((c) => sel.has(c.id));
-        const roomBtn = sel ? `<button class="chip small ${all ? "on" : ""}" data-action="pickroom" data-room="${esc(r)}">${all ? "Clear" : searching ? "Select these" : "Select all"}</button>` : "";
+        const roomBtn = sel ? `<button class="chip small ${all ? "on" : ""}" data-action="pickroom" data-room="${esc(r)}">${all ? "Clear" : searching ? "Tick these" : "Tick all"}</button>` : "";
         return `
         <div class="section-title ${sel ? "with-btn" : ""}"><span>${esc(r)} <span class="muted">· ${byRoom[r].length}</span></span>${roomBtn}</div>
         <div class="card list">${byRoom[r].map((c) => this._choreRow(c)).join("")}</div>`;
       }).join("");
     if (searching) {
-      const n = active.length + (sel ? 0 : archived.length);
+      const n = active.length + archived.length;
       if (!n) return `<div class="empty">No chores match "${esc(this._query.trim())}".<br><button class="btn" data-action="clearsearch">Clear search</button></div>`;
       const found = `<div class="muted search-count">${n} match${n === 1 ? "" : "es"}</div>`;
-      const arch = !sel && archived.length ? `
+      const arch = archived.length ? `
         <div class="section-title">Archived <span class="muted">· ${archived.length}</span></div>
         <div class="card list">${archived.map((c) => this._choreRow(c)).join("")}</div>` : "";
       return found + groups + arch;
     }
-    if (sel) return groups || '<div class="empty">No chores yet.</div>';
     const archivedHtml = archived.length ? `
       <details class="archived-box" ${this._showArchived ? "open" : ""}>
         <summary class="section-title" data-action="togglearchived">Archived <span class="muted">· ${archived.length} · kept out of the board and stats</span></summary>
@@ -566,25 +604,7 @@ class HomeglowPanel extends HTMLElement {
     const all = this._data.chores;
     const toCheck = all.filter((c) => c.review && !c.archived);
     if (this._reviewOnly && !toCheck.length) this._reviewOnly = false;
-    const sel = this._select;
     const list = `<div id="chorelist">${this._choreList()}</div>`;
-    if (sel) {
-      const picked = this._picked();
-      const pts = picked.reduce((n, c) => n + this._ptsFor(c), 0);
-      return `
-      <div class="card banner select-intro">
-        <ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon>
-        <span class="body"><b>Pick everything you've done</b>
-          <span class="muted">Tap chores, or "Select all" for a whole room, then mark them done together. Search to find them faster.</span></span>
-      </div>
-      ${this._searchBox()}
-      ${list}
-      <div class="select-bar">
-        <button class="btn" data-action="selectcancel">Cancel</button>
-        <span class="select-count">${picked.length ? `<b>${picked.length} selected</b><span class="muted">+${pts} pts</span>` : '<span class="muted">Nothing selected</span>'}</span>
-        <button class="btn primary" data-action="bulkopen" ${picked.length ? "" : "disabled"}><ha-icon icon="mdi:check-bold"></ha-icon> Mark done</button>
-      </div>`;
-    }
     const banner = toCheck.length ? `
       <div class="card banner">
         <ha-icon icon="mdi:lightbulb-on-outline"></ha-icon>
@@ -595,12 +615,12 @@ class HomeglowPanel extends HTMLElement {
     return `
       <div class="actions">
         <button class="btn primary big" data-action="add"><ha-icon icon="mdi:plus"></ha-icon> Add chore</button>
-        <button class="btn" data-action="selectmode"><ha-icon icon="mdi:checkbox-multiple-marked-outline"></ha-icon> Select &amp; mark done</button>
         <button class="btn" data-action="rooms"><ha-icon icon="mdi:cog-outline"></ha-icon> Settings</button>
       </div>
       ${banner}
       ${this._searchBox()}
-      ${list}`;
+      ${list}
+      ${this._selectBar()}`;
   }
 
   _ptsFor(c) {
@@ -609,7 +629,9 @@ class HomeglowPanel extends HTMLElement {
 
   _picked() {
     // Keep the order of the list (room, then name) so the summary reads naturally.
-    return this._select ? this._data.chores.filter((c) => this._select.has(c.id) && !c.archived) : [];
+    // Chores already cleared on the board this round can't be ticked again.
+    const cleared = new Set(this._data.board.filter((b) => b.cleared).map((b) => b.id));
+    return this._data.chores.filter((c) => this._select.has(c.id) && !c.archived && !cleared.has(c.id));
   }
 
   _defaultWho() {
@@ -962,7 +984,6 @@ class HomeglowPanel extends HTMLElement {
     if (tabBtn) {
       this._tab = tabBtn.dataset.tab;
       this._confirm = null;
-      this._select = null;
       this._render();
       if (this._tab === "stats" || this._tab === "insights") this._refresh();
       return;
@@ -977,8 +998,7 @@ class HomeglowPanel extends HTMLElement {
       case "open":
         this._sheet = { kind: "done", id: el.dataset.id, who: this._defaultWho() };
         break;
-      case "selectmode": this._select = new Set(); this._reviewOnly = false; break;
-      case "selectcancel": this._select = null; break;
+      case "selectcancel": this._select.clear(); break;
       case "pick": {
         const id = el.dataset.id;
         if (this._select.has(id)) this._select.delete(id); else this._select.add(id);
@@ -992,7 +1012,7 @@ class HomeglowPanel extends HTMLElement {
         return;
       }
       case "pickroom": {
-        // While searching, "Select these" only takes the chores that are showing.
+        // While searching, "Tick these" only takes the chores that are showing.
         const ids = this._data.chores.filter((c) => c.room === el.dataset.room && !c.archived && this._matches(c)).map((c) => c.id);
         const all = ids.every((id) => this._select.has(id));
         for (const id of ids) { if (all) this._select.delete(id); else this._select.add(id); }
@@ -1007,7 +1027,7 @@ class HomeglowPanel extends HTMLElement {
         this._sheet = null;
         this._render();
         const entries = await this._ws({ type: "homeglow/complete_many", chore_ids: ids, people });
-        this._select = null;
+        this._select.clear();
         this._render();
         const pts = entries.reduce((n, e) => n + e.points, 0);
         const cheer = CHEERS[Math.floor(Math.random() * CHEERS.length)];
@@ -1288,6 +1308,12 @@ const STYLE = `
   .edit-btn { position:absolute; top:6px; right:6px; width:40px; height:40px; border-radius:20px; border:0; background:none;
     color:var(--secondary-text-color); display:flex; align-items:center; justify-content:center; opacity:.7; }
   .edit-btn ha-icon { --mdc-icon-size:18px; } .edit-btn:hover { opacity:1; background:var(--secondary-background-color); }
+  .check { position:relative; cursor:pointer; background:var(--card-background-color, #fff); }
+  .check::after { content:""; position:absolute; inset:-10px; } /* 48px finger target around the 28px circle */
+  .chore .tick-btn { position:absolute; bottom:12px; right:12px; width:32px; height:32px; }
+  .chore .status { padding-right:40px; }
+  .chore.picked, .mini.picked { box-shadow:0 0 0 2px var(--primary-color); }
+  .mini { cursor:pointer; } .mini .body { flex:1; }
   .dot { width:10px; height:10px; border-radius:50%; background:var(--divider-color); }
   .dot.fresh { background:var(--hg-fresh); } .dot.due { background:var(--hg-due); } .dot.overdue { background:var(--hg-overdue); } .dot.new { background:var(--hg-new); }
 
