@@ -1,7 +1,7 @@
 /* Homeglow panel for Home Assistant. Plain web component, no build step. */
 
 // Keep in step with const.py VERSION (a test checks this).
-const VERSION = "0.17.0";
+const VERSION = "0.18.0";
 const EFFORT = ["Breeze", "Easy", "Steady", "Graft", "Beast"];
 const MINUTES = [5, 10, 15, 20, 30, 45, 60];
 const REPEATS = [
@@ -26,6 +26,8 @@ const PARTY_LINES = [
   "The house says thank you", "Shining like a star", "Glow up complete",
 ];
 const PARTY_MS = 5200;
+const WIPE_CARD_MS = 520; // sponge time per chore card
+const WIPE_HOP_MS = 160; // sponge hop to the next card
 
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -78,6 +80,7 @@ class HomeglowPanel extends HTMLElement {
 
   disconnectedCallback() {
     this._endParty?.();
+    this._endWipe?.();
     if (this._unsub) { this._unsub.then((u) => u()).catch(() => {}); this._unsub = null; }
     if (this._onReady) { this._hass?.connection?.removeEventListener("ready", this._onReady); this._onReady = null; }
   }
@@ -117,13 +120,23 @@ class HomeglowPanel extends HTMLElement {
   }
 
   async _refresh() {
+    let pending = null;
     try {
       const before = new Set((this._data?.board || []).map((c) => c.id));
       const wasDone = this._data ? !!this._data.round_done : null;
+      const wasGlow = this._data ? this._data.glow?.overall ?? 0 : null;
       this._data = await this._hass.callWS({ type: "homeglow/board" });
-      // Celebrate the moment the last chore of a round is cleared (on every open
-      // screen), but not when a page simply loads onto an already-finished round.
-      if (wasDone === false && this._data.round_done) this._celebrate();
+      // React the moment something changes (on every open screen), not when a
+      // page simply loads onto a finished round or a house that's already 100%.
+      const roundJustDone = wasDone === false && this._data.round_done;
+      const glowJustFull = wasGlow !== null && wasGlow < 100 && (this._data.glow?.overall ?? 0) >= 100;
+      if (roundJustDone && this._tab === "today" && this._shell && !this._wiping) {
+        // Draw the finished cards first (all ticked), then the sponge wipes them away.
+        this._showDone = true;
+        this._preWipe = true;
+        pending = () => this._wipe(glowJustFull ? () => this._celebrate() : null);
+      } else if (roundJustDone) this._showDone = false;
+      if (glowJustFull && !pending) this._celebrate();
       this._checkVersion(this._data.version);
       if (before.size) {
         for (const c of this._data.board) if (!before.has(c.id)) this._arrived.add(c.id);
@@ -135,6 +148,7 @@ class HomeglowPanel extends HTMLElement {
       this._error = err.message || String(err);
     }
     this._render();
+    if (pending) pending();
     setTimeout(() => this._arrived.clear(), 1200);
   }
 
@@ -237,6 +251,7 @@ class HomeglowPanel extends HTMLElement {
     const typing = root.activeElement?.dataset?.search !== undefined ? root.activeElement.selectionStart : null;
     if (this._error) main.innerHTML = `<div class="empty">Homeglow couldn't load: ${esc(this._error)}</div>`;
     else if (!this._data) main.innerHTML = `<div class="empty">Loading…</div>`;
+    else if (this._tab === "today" && this._wiping) { /* the sponge is mid-wipe: leave the cards be */ }
     else if (this._tab === "today") main.innerHTML = this._renderToday();
     else if (this._tab === "stats") main.innerHTML = this._renderStats();
     else if (this._tab === "insights") main.innerHTML = this._renderInsights();
@@ -335,19 +350,24 @@ class HomeglowPanel extends HTMLElement {
     }
     const left = board.filter((c) => !c.cleared).length;
     const cleared = board.length - left;
-    const title = this._data.round_done
+    const title = this._data.round_done && !this._preWipe
       ? `All done <span class="muted">· ${board.length} of ${board.length} cleared</span>`
       : `Pick one, any one <span class="muted">· ${cleared ? `${cleared} of ${board.length} done · ` : ""}next lot once all are cleared</span>`;
-    const finish = this._data.round_done ? `
+    // While the sponge is about to wipe, keep the cards where they were (no finish card above them).
+    const finish = this._data.round_done && !this._preWipe ? `
       <div class="card round-done">
-        <div class="sheet-title">The house thanks you ✨</div>
+        <div class="sheet-title">Squeaky clean ✨</div>
         <div class="muted">Every chore on the list is cleared. Ready for the next lot?</div>
         <button class="btn primary big" data-action="refreshlist"><ha-icon icon="mdi:refresh"></ha-icon> Refresh list</button>
+        <button class="linkish" data-action="showdone">${this._showDone ? "Hide what got done" : `See what got done · ${board.length}`}</button>
       </div>` : "";
+    // Once a round is finished the sponge has wiped the cards away; they can be peeked at.
+    const cards = !this._data.round_done || this._showDone
+      ? `<div class="grid">${board.map((c) => this._choreCard(c)).join("")}</div>` : "";
     return `${this._glowCard()}
       <div class="section-title">${title}</div>
       ${finish}
-      <div class="grid">${board.map((c) => this._choreCard(c)).join("")}</div>
+      ${cards}
       ${this._anytime()}
       ${this._selectBar()}`;
   }
@@ -788,10 +808,108 @@ class HomeglowPanel extends HTMLElement {
         <button class="person ${s.hidden.includes(p.id) ? "" : "on"}" data-action="hideperson" data-id="${esc(p.id)}">
           ${this._avatar(p, 56)}<span>${esc(p.name)}</span><span class="muted">${s.hidden.includes(p.id) ? "Hidden" : "Taking part"}</span>
         </button>`).join("")}</div>
-      <label class="label">Celebration <span class="muted">Plays when every chore in a round is cleared</span></label>
-      <button class="btn" data-action="partydemo"><ha-icon icon="mdi:party-popper"></ha-icon> Show me the celebration</button>
+      <label class="label">Celebrations <span class="muted">Have a look without ticking anything off</span></label>
+      <div class="chips">
+        <button class="btn" data-action="wipedemo"><ha-icon icon="mdi:spray-bottle"></ha-icon> Sponge wipe <span class="muted">· list cleared</span></button>
+        <button class="btn" data-action="partydemo"><ha-icon icon="mdi:party-popper"></ha-icon> Glow party <span class="muted">· house at 100%</span></button>
+      </div>
       <button class="btn primary big wide" data-action="saverooms">Save</button>
       <div class="row-btns"><button class="btn" data-action="close">Cancel</button></div>`;
+  }
+
+  // ------------------------------------------------------------ sponge wipe
+
+  /** A soapy sponge scrubs across each card of a finished round and wipes it away. */
+  _wipe(then = null, demo = false) {
+    this._endWipe();
+    const root = this.shadowRoot;
+    const grid = root.querySelector("#main .grid");
+    const cards = grid ? [...grid.querySelectorAll(".chore")] : [];
+    const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const finish = () => {
+      this._endWipe();
+      this._showDone = false;
+      this._render();
+      if (demo) this._showToast("That's the sponge wipe. Nothing was recorded.");
+      if (then) setTimeout(then, 250);
+    };
+    if (!cards.length || !grid.animate) { this._showDone = false; this._preWipe = false; this._render(); if (then) then(); return; }
+    this._wiping = true;
+    if (calm) {
+      // No scrubbing about: the cards simply fade away.
+      grid.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 600, fill: "forwards" });
+      this._wipeTimer = setTimeout(finish, 650);
+      return;
+    }
+    const host = grid.parentElement;
+    const base = host.getBoundingClientRect();
+    const layer = document.createElement("div");
+    layer.className = "wipe-layer";
+    layer.innerHTML = `<div class="sponge"><i class="suds a"></i><i class="suds b"></i><i class="suds c"></i></div>`;
+    host.style.position = "relative";
+    host.appendChild(layer);
+    this._wipeLayer = layer;
+    const sponge = layer.firstElementChild;
+    const sw = 92, sh = 62;
+    const keys = [];
+    const step = WIPE_CARD_MS + WIPE_HOP_MS;
+    const total = cards.length * step;
+    cards.forEach((card, i) => {
+      const r = card.getBoundingClientRect();
+      const x0 = r.left - base.left - sw * 0.6, x1 = r.right - base.left - sw * 0.4;
+      const y = r.top - base.top + r.height / 2 - sh / 2;
+      const t0 = (i * step + WIPE_HOP_MS) / total, t1 = ((i + 1) * step) / total;
+      // Scrub: a little up-and-down wiggle as it crosses the card.
+      for (let k = 0; k <= 6; k++) {
+        const f = k / 6;
+        keys.push({ offset: t0 + (t1 - t0) * f,
+          transform: `translate(${x0 + (x1 - x0) * f}px, ${y + (k % 2 ? -10 : 8) * (k && k < 6 ? 1 : 0)}px) rotate(${k % 2 ? -9 : 7}deg)` });
+      }
+      card.animate([
+        { clipPath: "inset(0 0 0 0 round var(--hg-radius))", opacity: 1 },
+        { clipPath: "inset(0 0 0 100% round var(--hg-radius))", opacity: 0.7 },
+      ], { duration: WIPE_CARD_MS, delay: i * step + WIPE_HOP_MS, easing: "linear", fill: "forwards" });
+    });
+    const first = keys[0].transform.replace(/rotate\([^)]*\)/, "rotate(0deg)");
+    sponge.animate([
+      { offset: 0, transform: `${first} scale(.2)`, opacity: 0 },
+      { ...keys[0], offset: Math.max(0.001, keys[0].offset * 0.9), opacity: 1 },
+      ...keys.slice(1),
+      { offset: 1, transform: keys[keys.length - 1].transform + " scale(.4)", opacity: 0 },
+    ], { duration: total + 300, easing: "linear", fill: "forwards" });
+    // Suds trail: bubbles pop out from wherever the sponge is.
+    const start = performance.now();
+    this._wipeBubbles = setInterval(() => {
+      if (performance.now() - start > total) return;
+      const r = sponge.getBoundingClientRect();
+      for (let n = 0; n < 2; n++) {
+        const b = document.createElement("i");
+        const size = 8 + Math.random() * 22;
+        b.className = "bubble";
+        b.style.cssText = `width:${size}px;height:${size}px;left:${r.left - base.left + Math.random() * r.width * 0.8}px;top:${r.top - base.top + r.height * (0.2 + Math.random() * 0.7)}px;--dx:${(Math.random() - 0.5) * 50}px;--dy:${-20 - Math.random() * 50}px;animation-duration:${900 + Math.random() * 900}ms`;
+        layer.appendChild(b);
+        setTimeout(() => b.remove(), 2000);
+      }
+    }, 55);
+    // A clean glint where each card was.
+    cards.forEach((card, i) => setTimeout(() => {
+      if (!this._wipeLayer) return;
+      const r = card.getBoundingClientRect();
+      const g = document.createElement("i");
+      g.className = "glint";
+      g.style.cssText = `left:${r.left - base.left + r.width * (0.3 + Math.random() * 0.5)}px;top:${r.top - base.top + r.height * (0.25 + Math.random() * 0.5)}px`;
+      layer.appendChild(g);
+    }, (i + 1) * step - 60));
+    this._wipeTimer = setTimeout(finish, total + 700);
+  }
+
+  _endWipe() {
+    clearTimeout(this._wipeTimer);
+    clearInterval(this._wipeBubbles);
+    this._wipeLayer?.remove();
+    this._wipeLayer = null;
+    this._wiping = false;
+    this._preWipe = false;
   }
 
   // ------------------------------------------------------------ celebration
@@ -810,7 +928,7 @@ class HomeglowPanel extends HTMLElement {
           <div class="party-sun"><ha-icon icon="mdi:white-balance-sunny"></ha-icon></div>
           <div class="party-big">100%</div>
           <div class="party-line">${esc(line)}</div>
-          <div class="party-sub">${demo ? "This is what you'll see when every chore is cleared" : "Every chore on the list is cleared"}</div>
+          <div class="party-sub">${demo ? "This is what you'll see when the house glow reaches 100%" : "House glow is at 100%. Every chore is fresh"}</div>
           <div class="party-tap">Tap anywhere to carry on</div>
         </div>
       </div>`;
@@ -1152,6 +1270,16 @@ class HomeglowPanel extends HTMLElement {
         // Just a show: nothing is recorded. Settings stay open underneath.
         this._celebrate(true);
         return;
+      case "wipedemo":
+        // Just a show over today's cards: nothing is recorded, and they come back after.
+        this._sheet = null;
+        this._tab = "today";
+        this._showDone = true;
+        this._preWipe = true;
+        this._render();
+        this._wipe(null, true);
+        return;
+      case "showdone": this._showDone = !this._showDone; break;
       case "partyclose": this._endParty(); return;
       case "saverooms": {
         const rooms = s.roomsText.split("\n").map((r) => r.trim()).filter(Boolean);
@@ -1359,6 +1487,28 @@ const STYLE = `
     display:flex; align-items:center; gap:16px; padding:12px 12px 12px 20px; border-radius:28px; background:#323232; color:#fff;
     box-shadow:0 4px 16px rgba(0,0,0,.3); animation:fade .2s; max-width:calc(100% - 32px); font-size:15px; }
   .toast button { background:none; border:0; color:var(--hg-glow); font-weight:600; min-height:40px; padding:0 12px; }
+
+  /* Round cleared: a sponge with suds wipes the cards away. */
+  .wipe-layer { position:absolute; inset:0; pointer-events:none; z-index:4; overflow:visible; }
+  .sponge { position:absolute; left:0; top:0; width:92px; height:62px; border-radius:14px; opacity:0;
+    background:radial-gradient(circle at 20% 70%, rgba(0,0,0,.08) 0 3px, transparent 4px) 0 0/16px 14px,
+      radial-gradient(circle at 70% 40%, rgba(0,0,0,.07) 0 2px, transparent 3px) 0 0/12px 12px,
+      linear-gradient(#3fae5a 0 30%, #2e8f47 30% 34%, #ffd54f 34%, #ffc531);
+    box-shadow:0 6px 14px rgba(0,0,0,.25), inset 0 -4px 0 rgba(0,0,0,.08); will-change:transform; }
+  .suds { position:absolute; border-radius:50%; background:radial-gradient(circle at 35% 30%, #fff, #f1f6ff 60%, #d8e6f5); box-shadow:0 1px 2px rgba(0,0,0,.12); }
+  .suds.a { width:26px; height:26px; left:-8px; top:-10px; } .suds.b { width:18px; height:18px; left:12px; top:-14px; }
+  .suds.c { width:22px; height:22px; right:-8px; bottom:-8px; }
+  .bubble { position:absolute; border-radius:50%; pointer-events:none;
+    background:radial-gradient(circle at 32% 28%, rgba(255,255,255,.95) 0 18%, rgba(255,255,255,.25) 32%, color-mix(in srgb, var(--primary-color) 22%, transparent) 70%, rgba(255,255,255,.6) 100%);
+    border:1px solid rgba(255,255,255,.7); animation:bubble 1.2s ease-out forwards; }
+  @keyframes bubble { 0% { transform:scale(.3); opacity:0; } 15% { opacity:1; transform:scale(1); }
+    85% { opacity:.9; transform:translate(var(--dx), var(--dy)) scale(1.05); } 100% { opacity:0; transform:translate(var(--dx), var(--dy)) scale(1.6); } }
+  .glint { position:absolute; width:34px; height:34px; margin:-17px 0 0 -17px; pointer-events:none;
+    background:conic-gradient(from 45deg, transparent 0 10%, #fff 12.5%, transparent 15% 35%, #fff 37.5%, transparent 40% 60%, #fff 62.5%, transparent 65% 85%, #fff 87.5%, transparent 90%);
+    -webkit-mask:radial-gradient(circle, #000 0 30%, transparent 70%); mask:radial-gradient(circle, #000 0 30%, transparent 70%);
+    filter:drop-shadow(0 0 6px var(--hg-glow)); animation:glint .8s ease-out forwards; }
+  @keyframes glint { 0% { transform:scale(0) rotate(0); opacity:0; } 40% { transform:scale(1.2) rotate(30deg); opacity:1; } 100% { transform:scale(.2) rotate(70deg); opacity:0; } }
+  .linkish { background:none; border:0; color:var(--primary-color); font-size:14px; min-height:40px; padding:0 12px; }
 
   /* 100% celebration: a warm bloom, twinkling stars and a glowing card. */
   .party { position:fixed; inset:0; z-index:30; display:flex; align-items:center; justify-content:center; cursor:pointer;
